@@ -307,39 +307,40 @@ export function registerStatusTool(_pi: ExtensionAPI) {
             try { return JSON.parse(readFileSync(join(rcDir, f), "utf8")); } catch { return null; }
           };
           const on = T("开", "on"), off = T("关", "off"), yes = T("已授权", "authorized"), no = T("未授权", "not authorized");
-          const L: string[] = [T("授权状态（时间=授权时刻）", "Permissions (time = authorized at)") + ":"];
-          // 【重启】
-          L.push("  " + T("【重启】", "[reboot]"));
+          const dspW = (s: string) => { let w = 0; for (const ch of s) w += ch.charCodeAt(0) > 0xff ? 2 : 1; return w; };
+          const padW = (s: string, w: number) => s + " ".repeat(Math.max(0, w - dspW(s)));
+          const grReboot = T("重启", "reboot"), grModel = T("模型", "model"), grDir = T("目录", "dirs"), grTool = T("工具", "tools");
+          const rows: [string, string, string, string][] = []; // [授权项, 组, 状态, 详情]
           const fr = readAuth("full-reboot-auth");
-          L.push(`    full-reboot: ${fr?.authorized ? yes : no}${fr?.ts ? ` (${fmtTs(fr.ts)})` : ""}`);
+          rows.push(["full-reboot", grReboot, fr?.authorized ? yes : no, fr?.ts ? fmtTs(fr.ts) : ""]);
           const sr = readAuth("self-reboot-auth");
-          if (sr?.authorized) L.push(`    self-reboot: ${yes} (${fmtTs(sr.ts)}) [legacy]`); // 未授权不显示（legacy，2026-09-23）
-          // 【模型】
-          L.push("  " + T("【模型】", "[model]"));
+          if (sr?.authorized) rows.push(["self-reboot", grReboot, yes, `${fmtTs(sr.ts)} [legacy]`]); // 未授权不显示（legacy）
           const ms = readAuth("model-switch-auth.json");
           const msDesc = ms?.authorized ? (ms?.all ? T("任意", "any") : ((ms?.models || []).join(",") || "?")) : "";
-          L.push(`    model-switch: ${ms?.authorized ? yes : no}${ms?.authorized ? ` (${msDesc})` : ""}${ms?.ts ? ` (${fmtTs(ms.ts)})` : ""}`);
-          // 【目录/文件】
-          L.push("  " + T("【目录/文件】", "[dirs/files]"));
-          try {
-            const trust = JSON.parse(readFileSync(join(homedir(), ".teyvat/config/authorize.json"), "utf8"));
-            const e = trust?.agents?.[pid] || {};
-            L.push(`    ${T("全量白名单", "full whitelist")}(all): ${e.all ? on : off}`);
-            L.push(`    ${T("root 授权", "root auth")}: ${e.root ? on : off}`);
-            const dirs = (e.trusted || []).filter((t: any) => !t.until || t.until > Date.now());
-            if (dirs.length) {
-              L.push(`    ${T("信任目录", "trusted dirs")} (${dirs.length}):`);
-              for (const t of dirs) L.push(`      - ${t.path}${t.until ? ` ${T("(剩", "(left")} ${Math.ceil((t.until - Date.now()) / 60000)}${T("分钟)", "min)")}` : ""}`);
-            } else {
-              L.push(`    ${T("信任目录", "trusted dirs")}: ${T("(无)", "(none)")}`);
-            }
-          } catch { /* authorize.json 不存在 */ }
-          // 【工具】
-          L.push("  " + T("【工具】", "[tools]"));
-          try {
-            const ta = JSON.parse(readFileSync(join(homedir(), ".teyvat/config/tools-auth", pid, "tools-auth.json"), "utf8"));
-            L.push(`    ${T("持久授权", "persistent")}: enable[${(ta.enabled || []).join(",") || T("无", "none")}] disable[${(ta.disabled || []).join(",") || T("无", "none")}]`);
-          } catch { L.push(`    ${T("持久授权", "persistent")}: ${T("(无)", "(none)")}`); }
+          rows.push(["model-switch", grModel, ms?.authorized ? yes : no, ms?.authorized ? (msDesc + (ms?.ts ? ` · ${fmtTs(ms.ts)}` : "")) : ""]);
+          let e: any = {};
+          try { e = JSON.parse(readFileSync(join(homedir(), ".teyvat/config/authorize.json"), "utf8"))?.agents?.[pid] || {}; } catch (err) { console.error("[spirit.abio.status/status.ts] " + ((err as any)?.message || err)); }
+          rows.push([T("全量白名单", "full whitelist") + "(all)", grDir, e.all ? on : off, ""]);
+          rows.push([T("root 授权", "root auth"), grDir, e.root ? on : off, ""]);
+          const dirs = (e.trusted || []).filter((t: any) => !t.until || t.until > Date.now());
+          if (dirs.length) {
+            rows.push([T("信任目录", "trusted dirs"), grDir, String(dirs.length), `${dirs[0].path}${dirs[0].until ? ` (${Math.ceil((dirs[0].until - Date.now()) / 60000)}min)` : ""}`]);
+            for (let i = 1; i < dirs.length; i++) rows.push(["", "", "", `${dirs[i].path}${dirs[i].until ? ` (${Math.ceil((dirs[i].until - Date.now()) / 60000)}min)` : ""}`]);
+          } else {
+            rows.push([T("信任目录", "trusted dirs"), grDir, T("(无)", "(none)"), ""]);
+          }
+          let ta: any = null;
+          try { ta = JSON.parse(readFileSync(join(homedir(), ".teyvat/config/tools-auth", pid, "tools-auth.json"), "utf8")); } catch (err) { console.error("[spirit.abio.status/status.ts] " + ((err as any)?.message || err)); }
+          rows.push([T("持久授权", "persistent"), grTool, "", ta ? `enable[${(ta.enabled || []).join(",") || T("无", "none")}] disable[${(ta.disabled || []).join(",") || T("无", "none")}]` : T("(无)", "(none)")]);
+          // 渲染对齐表格（CJK 宽度感知）
+          const hItem = T("授权项", "item"), hGrp = T("组", "group"), hSt = T("状态", "status"), hDet = T("详情", "detail");
+          const w1 = Math.max(...rows.map((r) => dspW(r[0])), dspW(hItem));
+          const w2 = Math.max(...rows.map((r) => dspW(r[1])), dspW(hGrp));
+          const w3 = Math.max(...rows.map((r) => dspW(r[2])), dspW(hSt));
+          const L: string[] = [T("授权状态（时间=授权时刻）", "Permissions (time = authorized at)") + ":"];
+          L.push("  " + padW(hItem, w1) + "  " + padW(hGrp, w2) + "  " + padW(hSt, w3) + "  " + hDet);
+          L.push("  " + "─".repeat(w1 + w2 + w3 + dspW(hDet) + 8));
+          for (const r of rows) L.push("  " + padW(r[0], w1) + "  " + padW(r[1], w2) + "  " + padW(r[2], w3) + "  " + r[3]);
           return { content: [{ type: "text", text: L.join("\n") }] };
         } catch (e: any) {
           return { content: [{ type: "text", text: T(`读取权限失败: ${e?.message || e}`, `Failed to read permissions: ${e?.message || e}`) }], isError: true };
