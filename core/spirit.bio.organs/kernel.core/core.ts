@@ -74,7 +74,8 @@ const __consoleErrDir = join(homedir(), ".teyvat", "LogData", __consoleErrId);
 const __consoleErrPath = join(__consoleErrDir, "console-error.log");
 try { mkdirSync(__consoleErrDir, { recursive: true }); } catch { /* 目录创建失败则放弃（此处禁止 console.error：会递归进重定向后的自身） */ }
 console.error = (...args: any[]) => {
-  try { appendFileSync(__consoleErrPath, new Date().toISOString() + " " + args.map(String).join(" ") + "\n"); } catch { /* 日志写入失败则静默丢弃（禁止 console.error 递归） */ }
+  // 2026-12-18：Error 对象打 .stack（之前 map(String) 只留一行 message → uncaughtException 堆栈全丢）
+  try { appendFileSync(__consoleErrPath, new Date().toISOString() + " " + args.map((a: any) => (a && typeof a === "object" && a.stack) ? a.stack : String(a)).join(" ") + "\n"); } catch { /* 日志写入失败则静默丢弃（禁止 console.error 递归） */ }
   // 不再输出 stderr（TUI 会显示成垃圾），错误已入日志文件可查
 };
 
@@ -113,6 +114,20 @@ function detectRole(sessionFile?: string | null): string {
 }
 
 export default function kernelMain(pi: ExtensionAPI) {
+  // 2026-12-18（PROPOSAL 043 阶段 2）：attach TUI 客户端模式 —— session 真身在 daemon 子进程里。
+  // 客户端只做 UI（InteractiveMode + RemoteSession），**不装配器官**：heart/memory/social/bioclock 等器官的
+  // session_start 副作用（写 main.pid / 杀旧主进程 heart.ts:474 / 写 context.md / 发在线心跳…）绝不能在这个进程跑。
+  // （实测：不加这个 guard，attach TUI 的 heart session_start 会把 daemon 子进程当「旧主进程」杀掉 → session 死亡）
+  if (process.env.PAIMON_ATTACH_SID) {
+    try {
+      (globalThis as any).__genshinSendCustomMessage = (type: string, content: string, details?: unknown, overrides?: any) => {
+        try { sendCustomMessage(pi, type, content, details, overrides); } catch (e) { console.error("[kernel.core] attach sendCustomMessage: " + ((e as any)?.message || e)); }
+      };
+      registerGodCommands(pi);
+      console.error("[kernel.core] attach client mode (PAIMON_ATTACH_SID=" + process.env.PAIMON_ATTACH_SID + ") → 仅注册 god 命令，跳过器官装配");
+    } catch (e) { console.error("[kernel.core] attach init: " + ((e as any)?.message || e)); }
+    return;
+  }
   // 自动备份调度（从 bioclock 迁入 backup.ts，此处启动）
   import("../../god.frontend.cli/backup.ts").then(m => m.startAutoBackup()).catch(e => console.error("[kernel.core] startAutoBackup: " + ((e as any)?.message || e)));
   // 2026-08-20：全局消息桥——命令层（god.tui/commands/）拿不到 pi，

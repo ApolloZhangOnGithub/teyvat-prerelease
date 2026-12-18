@@ -397,9 +397,49 @@ case "$NAME" in
         echo "  usage: genshin daemon start|stop|status"; exit 1;;
     esac;;
   attach)
-    # [2026-12-18] PROPOSAL 043 阶段 2 第一步：daemon 轻量终端客户端（genshin attach <name|sid> [--create]）
-    node "$PAIMON_CLI/attach.cjs" "$@"
-    exit $?;;
+    # [2026-12-18] PROPOSAL 043 阶段 2：genshin attach <name|sid> [--text] [--create]
+    #   默认 = TUI 客户端（RemoteSession：环境变量 PAIMON_ATTACH_SID 被 main.js override 读 → 走 RemoteSession）
+    #   --text = 纯文本客户端（attach.cjs，阶段 2 第一步）；无参 = 列 daemon session（同样走 attach.cjs）
+    _at_text=0; _at_target=""
+    for _a in "$@"; do
+      case "$_a" in
+        --text) _at_text=1;;
+        --*) ;;
+        "") ;;
+        *) [ -z "$_at_target" ] && _at_target="$_a";;
+      esac
+    done
+    if [ "$_at_text" = "1" ] || [ -z "$_at_target" ]; then
+      node "$PAIMON_CLI/attach.cjs" "$@"
+      exit $?
+    fi
+    # name|sid → sid（同 list.cjs 源：plist.json 非 archive）
+    _at_id=$(node --input-type=commonjs -e "
+      const fs=require('fs');
+      const list=JSON.parse(fs.readFileSync('$PLIST','utf8')).filter(x=>!x.archived);
+      const arg=process.argv[1];
+      const hit=list.find(x=>x.id===arg||x.name===arg);
+      if(hit) console.log(hit.id);
+    " "$_at_target" 2>/dev/null)
+    if [ -z "$_at_id" ]; then
+      echo "$(_l "未找到 agent: $_at_target (attach 需要完整名字或 ID)" "Agent not found: $_at_target (attach needs full name or ID)")"
+      exit 1
+    fi
+    # daemon 没跑 → 自动 start（同 genshin daemon start 的起法）
+    if [ ! -S "$PAIMON_HOME/RuntimeCache/daemon.sock" ]; then
+      echo "$(_l "  daemon 未运行，自动启动…" "  daemon not running — starting…")"
+      mkdir -p "$PAIMON_HOME/LogData/_daemon" 2>/dev/null
+      perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- node "$PAIMON_CLI/daemon.cjs" >> "$PAIMON_HOME/LogData/_daemon/daemon.log" 2>&1 &
+      for _w in $(seq 1 50); do [ -S "$PAIMON_HOME/RuntimeCache/daemon.sock" ] && break; sleep 0.1; done
+    fi
+    _at_name=$(node --input-type=commonjs -e "try{const j=JSON.parse(require('fs').readFileSync(process.argv[1]+'/identity.json','utf8'));if(j&&j.name)console.log(j.name)}catch(e){}" "$PAIMON_HOME/IdentityData/$_at_id" 2>/dev/null)
+    [ -z "$_at_name" ] && _at_name="$_at_id"
+    export PAIMON_ATTACH_SID="$_at_id"
+    export PAIMON_AGENT_ID="$_at_id"
+    export PAIMON_AGENT_NAME="$_at_name"
+    # TUI 客户端（RemoteSession connect 时带 create:true → session 不在 daemon 里会自动 session_create）
+    exec node "$RUNTIME_CLI" -ne -e "$PAIMON_EXT/index.ts" --session-dir "$PAIMON_HOME/SessionData/$_at_id"
+    ;;
   sync)
     # [云同步已废弃 2026-09-05，PROPOSAL 036 替代] agent 单机存活，不做跨机状态同步；代码保留不删。
     echo "$(_l "  云同步已废弃（agent 单机存活，机间走 social 通讯）。" "  Cloud sync deprecated (agents live per-machine; cross-device via social).")"

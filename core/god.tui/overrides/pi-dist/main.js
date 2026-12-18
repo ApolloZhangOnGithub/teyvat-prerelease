@@ -38,6 +38,8 @@ import { initTheme, stopThemeWatcher } from "./modes/interactive/theme/theme.js"
 import { handleConfigCommand, handlePackageCommand } from "./package-manager-cli.js";
 import { isLocalPath, normalizePath, resolvePath } from "./utils/paths.js";
 import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.js";
+// ── teyvat PROPOSAL 043 阶段 2：RemoteSession ──────────────────────────
+import { RemoteSession, RemoteSessionRuntime } from "./modes/interactive/remote-session.js";
 // ── EPIPE 兜底（2026-08-20，frontierLM 转交的闪退 BUG）────────────────────────
 // stdout/stderr 管道对端关闭（用户关终端 / blackbox 的 pty 死亡 / tmux pane 关闭）后，
 // 任何写 stdout 都抛 write EPIPE：若发生在 core.ts 注册 uncaughtException 之前（启动早期）
@@ -696,11 +698,39 @@ export async function main(args, options) {
         };
     };
     time("createRuntime");
-    const runtime = await createAgentSessionRuntime(createRuntime, {
+    let runtime = await createAgentSessionRuntime(createRuntime, {
         cwd: sessionManager.getCwd(),
         agentDir,
         sessionManager,
     });
+    // ── teyvat PROPOSAL 043 阶段 2：PAIMON_ATTACH_SID → RemoteSession ──
+    if (process.env.PAIMON_ATTACH_SID && appMode === "interactive") {
+        const attachSid = process.env.PAIMON_ATTACH_SID;
+        const PAIMON_HOME = process.env.PAIMON_HOME || join(homedir(), ".teyvat");
+        const DAEMON_SOCK = join(PAIMON_HOME, "RuntimeCache", "daemon.sock");
+        console.error(chalk.cyan(`[attach] 连 daemon → sid=${attachSid}`));
+        const rs = new RemoteSession(attachSid, DAEMON_SOCK);
+        await rs.connect();
+        console.error(chalk.cyan(`[attach] 已 attach ${attachSid}，创建 RemoteSessionRuntime`));
+        const { services: existingServices } = runtime;
+        // 2026-12-18：InteractiveMode.bindCurrentSessionExtensions 调 session.bindExtensions(bindings) ——
+        // RemoteSession 本身没有 extension 绑定管道；直接委托给刚才建好的本地 AgentSession（扩展/extensionRunner 是同一套 services）。
+        const localSession = runtime.session;
+        const rsRuntime = new RemoteSessionRuntime(rs, {
+            cwd: sessionManager.getCwd(),
+            agentDir,
+            settingsManager: existingServices.settingsManager,
+            modelRegistry: existingServices.modelRegistry,
+            // 2026-12-18：extensionRunner 不在 services 上（services 只有 cwd/agentDir/authStorage/settingsManager/modelRegistry/resourceLoader）——"
+            // 它在 AgentSession 上。改从 localSession 取。
+            extensionRunner: localSession.extensionRunner || existingServices.extensionRunner,
+            resourceLoader: existingServices.resourceLoader,
+        });
+        rs.bindExtensions = (bindings) => localSession.bindExtensions(bindings);
+        runtime = rsRuntime;
+        console.error(chalk.cyan(`[attach] RemoteSessionRuntime 就绪，启动 TUI`));
+    }
+    // ── end PAIMON_ATTACH_SID ────────────────────────────────────────────
     time("createAgentSessionRuntime");
     const { services, session, modelFallbackMessage } = runtime;
     const { settingsManager, modelRegistry, resourceLoader } = services;
