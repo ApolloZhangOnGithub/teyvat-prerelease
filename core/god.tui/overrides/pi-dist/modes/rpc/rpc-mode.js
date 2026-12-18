@@ -15,6 +15,10 @@ import { flushRawStdout, takeOverStdout, waitForRawStdoutBackpressure, writeRawS
 import { killTrackedDetachedChildren } from "../../utils/shell.js";
 import { theme } from "../interactive/theme/theme.js";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.js";
+// 2026-12-18 daemon 化阶段 0（PROPOSAL 043）：Unix socket 多客户端传输
+import * as net from "node:net";
+import * as fs from "node:fs";
+import * as path from "node:path";
 /**
  * Run in RPC mode.
  * Listens for JSON commands on stdin, outputs events and responses on stdout.
@@ -24,8 +28,39 @@ export async function runRpcMode(runtimeHost) {
     let session = runtimeHost.session;
     let unsubscribe;
     let unsubscribeBackpressure;
+    // ── 2026-12-18 daemon 化阶段 0（PROPOSAL 043）：`--listen unix://<sock>` 多客户端 JSONL socket ──
+    // 默认（没有 --listen）行为与原来完全一致：stdin/stdout JSONL 单客户端。
+    // 有 --listen 时：Unix socket server，多客户端连接；事件广播所有连接，命令响应按 id 只回发起连接；
+    //   stdin EOF 不 shutdown（daemon 常驻）；stdio 通道仍可用（兼容 one-shot 客户端）。
+    const listenSpec = (() => {
+        const a = process.argv;
+        for (let i = 0; i < a.length; i++) {
+            if (a[i] === "--listen" && a[i + 1]) return a[i + 1];
+            if (a[i].startsWith("--listen=")) return a[i].slice("--listen=".length);
+        }
+        return process.env.PAIMON_RPC_LISTEN || null;
+    })();
+    const listenMode = !!listenSpec;
+    const sockPath = listenSpec ? String(listenSpec).replace(/^unix:\/\//, "") : null;
+    const connections = new Set();
+    const responseOwner = new Map(); // command.id → 发起该命令的连接（响应定向，事件广播）
+    let rpcServer = null;
     const output = (obj) => {
-        writeRawStdout(serializeJsonLine(obj));
+        if (!listenMode) {
+            writeRawStdout(serializeJsonLine(obj));
+            return;
+        }
+        let payload;
+        try { payload = serializeJsonLine(obj); } catch { return; }
+        if (obj && obj.type === "response" && obj.id !== undefined && responseOwner.has(obj.id)) {
+            const owner = responseOwner.get(obj.id);
+            responseOwner.delete(obj.id);
+            try { owner.write(payload); } catch { connections.delete(owner); }
+            return;
+        }
+        for (const c of connections) {
+            try { c.write(payload); } catch { connections.delete(c); }
+        }
     };
     const success = (id, command, data) => {
         if (data === undefined) {
@@ -566,6 +601,10 @@ export async function runRpcMode(runtimeHost) {
         }
         unsubscribe?.();
         unsubscribeBackpressure?.();
+        // 2026-12-18 daemon 阶段 0：关闭 socket server + 连接
+        try { rpcServer?.close(); } catch { /* server 已关/未开：忽略 */ }
+        for (const c of connections) { try { c.destroy(); } catch { /* 连接已断：忽略 */ } }
+        connections.clear();
         await runtimeHost.dispose();
         detachInput();
         process.stdin.pause();
@@ -579,7 +618,7 @@ export async function runRpcMode(runtimeHost) {
             return;
         await shutdown();
     }
-    const handleInputLine = async (line) => {
+    const handleInputLine = async (line, conn) => {
         let parsed;
         try {
             parsed = JSON.parse(line);
@@ -588,6 +627,10 @@ export async function runRpcMode(runtimeHost) {
             output(error(undefined, "parse", `Failed to parse command: ${parseError instanceof Error ? parseError.message : String(parseError)}`));
             await waitForRawStdoutBackpressure();
             return;
+        }
+        // daemon 阶段 0：记下命令的发起连接（响应按 id 定向回去；事件仍广播）
+        if (conn && parsed && typeof parsed === "object" && parsed.id !== undefined) {
+            responseOwner.set(parsed.id, conn);
         }
         // Handle extension UI responses
         if (typeof parsed === "object" &&
@@ -617,18 +660,53 @@ export async function runRpcMode(runtimeHost) {
         }
     };
     const onInputEnd = () => {
+        // daemon 阶段 0：listen 模式下 stdin EOF 不等于会话结束（等 socket 客户端）
+        if (listenMode) return;
         void shutdown();
     };
     process.stdin.on("end", onInputEnd);
     detachInput = (() => {
         const detachJsonl = attachJsonlLineReader(process.stdin, (line) => {
-            void handleInputLine(line);
+            void handleInputLine(line, null);
         });
         return () => {
             detachJsonl();
             process.stdin.off("end", onInputEnd);
         };
     })();
+    // ── daemon 阶段 0：Unix socket server（JSONL over socket，多客户端）──
+    if (listenMode && sockPath) {
+        try {
+            fs.mkdirSync(path.dirname(sockPath), { recursive: true });
+            try { if (fs.existsSync(sockPath)) fs.unlinkSync(sockPath); } catch { /* stale socket 清理失败 → listen() 会报错 */ }
+            rpcServer = net.createServer((sock) => {
+                connections.add(sock);
+                sock.setEncoding("utf8");
+                let buf = "";
+                sock.on("data", (chunk) => {
+                    buf += chunk;
+                    let nl;
+                    while ((nl = buf.indexOf("\n")) >= 0) {
+                        const line = buf.slice(0, nl).trim();
+                        buf = buf.slice(nl + 1);
+                        if (line) void handleInputLine(line, sock);
+                    }
+                });
+                const drop = () => { connections.delete(sock); };
+                sock.on("close", drop);
+                sock.on("error", drop);
+            });
+            rpcServer.on("error", (e) => {
+                process.stderr.write(`[rpc-mode] listen ${sockPath} failed: ${e?.message || e}\n`);
+            });
+            rpcServer.listen(sockPath, () => {
+                try { fs.chmodSync(sockPath, 0o600); } catch { /* 权限收紧失败不致命 */ }
+                process.stderr.write(`[rpc-mode] listening unix://${sockPath}\n`);
+            });
+        } catch (e) {
+            process.stderr.write(`[rpc-mode] listen setup error: ${e?.message || e}\n`);
+        }
+    }
     // Keep process alive forever
     return new Promise(() => { });
 }
