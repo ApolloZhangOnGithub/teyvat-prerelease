@@ -17,9 +17,10 @@
  * 环境变量：IM_DEMO_SID / IM_DEMO_NAME / IM_DEMO_PORT
  */
 import http from "node:http";
+import crypto from "node:crypto";
 import {
   readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync,
-  statSync, renameSync, unlinkSync, readdirSync,
+  statSync, renameSync, unlinkSync, readdirSync, chmodSync,
 } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
@@ -28,11 +29,50 @@ import { fileURLToPath } from "node:url";
 // ── 路径与常量（对齐 communicate.ts）─────────────────────────────────────
 const __dir = dirname(fileURLToPath(import.meta.url));
 const HOME = homedir();
-const SOCIAL = join(HOME, ".teyvat", "SocialData");
+const PAIMON_HOME = process.env.PAIMON_HOME || join(HOME, ".teyvat");
+const SOCIAL = join(PAIMON_HOME, "SocialData");
 const REGISTRY_FILE = join(SOCIAL, "registry.json");
 const INBOX_DIR = join(SOCIAL, "inbox");
 const TRIGGERS_DIR = join(SOCIAL, "triggers");
 const HEARTBEAT_DIR = join(SOCIAL, "heartbeat");
+const TOKEN_FILE = join(PAIMON_HOME, "RuntimeCache", "im-server.token");
+const AUTH_TOKEN = process.env.IM_AUTH_TOKEN || crypto.randomBytes(24).toString("hex");
+try {
+  mkdirSync(dirname(TOKEN_FILE), { recursive: true });
+  writeFileSync(TOKEN_FILE, AUTH_TOKEN + "\n", { mode: 0o600 });
+  chmodSync(TOKEN_FILE, 0o600);
+} catch (e) {
+  console.error("[im-demo] write token failed:", e?.message || e);
+}
+const SID_RE = /^[a-f0-9]{8}$/i;
+const GID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+function assertValidSid(sid) {
+  if (typeof sid !== "string" || !SID_RE.test(sid)) throw new Error("invalid sid");
+  return sid;
+}
+function assertValidGid(gid) {
+  if (typeof gid !== "string" || !GID_RE.test(gid)) throw new Error("invalid group id");
+  return gid;
+}
+function isAuthorized(req, url) {
+  const auth = String(req.headers.authorization || "");
+  if (auth.startsWith("Bearer ")) {
+    const got = auth.slice(7).trim();
+    if (got.length === AUTH_TOKEN.length && crypto.timingSafeEqual(Buffer.from(got), Buffer.from(AUTH_TOKEN))) return true;
+  }
+  const qTok = url.searchParams.get("token") || "";
+  if (qTok.length === AUTH_TOKEN.length && crypto.timingSafeEqual(Buffer.from(qTok), Buffer.from(AUTH_TOKEN))) return true;
+  return false;
+}
+function corsHeaders(req) {
+  const origin = String(req?.headers?.origin || "");
+  const allowed = origin === `http://127.0.0.1:${PORT}` || origin === `http://localhost:${PORT}`;
+  return allowed ? {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type,Authorization",
+  } : {};
+}
 const GROUPS_DIR = join(SOCIAL, "groups");
 
 // ── 跨设备（AgentTableSync：sync.paimon.beer；对齐 communicate.ts）──
@@ -153,9 +193,9 @@ function readJson(file, fallback) {
 function writeJson(file, data) {
   try {
     mkdirSync(dirname(file), { recursive: true });
-    const tmp = `${file}.tmp`;
+    const tmp = `${file}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(data, null, 2));
-    renameSync(tmp, file); // 原子写（同 communicate.ts writeJson）
+    renameSync(tmp, file); // 原子写（PID 独立 tmp 防并发踩踏）
   } catch (e) {
     console.error("[im-demo] writeJson:", e.message);
   }
@@ -165,6 +205,7 @@ function appendLine(file, obj) {
   appendFileSync(file, JSON.stringify(obj) + "\n", "utf8");
 }
 function inboxFile(sid) {
+  assertValidSid(sid);
   return join(INBOX_DIR, `${sid}.jsonl`);
 }
 
@@ -275,9 +316,9 @@ function readInboxMessages(sid) {
 function conversation(peer) {
   if (String(peer).startsWith("group:")) {
     // 群：聚合所有群成员 inbox 里 to=group:<gid> 的消息（按 id 去重、按时间排序）
-    const gid = String(peer).slice(6);
+    const gid = assertValidGid(String(peer).slice(6));
     const g = readJson(join(GROUPS_DIR, `${gid}.json`), null);
-    const members = [SELF_SID, ...((g && g.members) || [])];
+    const members = [SELF_SID, ...((g && g.members) || []).filter((m) => SID_RE.test(String(m)))];
     const byId = new Map();
     for (const m of members) {
       for (const msg of readInboxMessages(m)) {
@@ -288,12 +329,14 @@ function conversation(peer) {
     }
     return [...byId.values()].sort((a, b) => (a.ts || 0) - (b.ts || 0));
   }
+  assertValidSid(String(peer));
   return readMyInbox().filter((m) => (m.out && m.to === peer) || (!m.out && m.from === peer));
 }
 
 // ── agent 视角：聚合指定 agent 的全部 social（收到 + 发出，含 agent↔agent）──
 // 收到 = inbox/<sid>.jsonl；发出 = 扫所有 inbox 里 from=<sid>（agent 侧 social 不镜像自己，需聚合）
 function agentSocial(sid) {
+  assertValidSid(String(sid));
   const byId = new Map();
   for (const m of readInboxMessages(sid)) { if (!byId.has(m.id)) byId.set(m.id, { ...m, out: false }); }
   try {
@@ -339,18 +382,20 @@ function listGroups() {
   }
 }
 function createGroup(name, members) {
+  const cleanMembers = (Array.isArray(members) ? members : []).map(String).filter((m) => SID_RE.test(m));
+  if (!cleanMembers.length) throw new Error("valid member sids required");
   const gid = "gm" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
   const g = {
     id: gid,
     name: name || "群聊",
-    members: [...new Set([SELF_SID, ...members])], // 自己也是成员（微信群语义）
+    members: [...new Set([SELF_SID, ...cleanMembers])], // 自己也是成员（微信群语义）
     created: Date.now(),
   };
-  mkdirSync(GROUPS_DIR, { recursive: true });
-  writeFileSync(join(GROUPS_DIR, `${gid}.json`), JSON.stringify(g, null, 2), "utf8");
+  writeJson(join(GROUPS_DIR, `${gid}.json`), g);
   return g;
 }
 function sendToGroup(gid, text, mode) {
+  assertValidGid(gid);
   const g = readJson(join(GROUPS_DIR, `${gid}.json`), null);
   if (!g) throw new Error(`group ${gid} not found`);
   const ts = Date.now();
@@ -360,11 +405,13 @@ function sendToGroup(gid, text, mode) {
     mode, mode_used: mode, text, ts, injected: false,
   };
   for (const m of g.members || []) {
-    if (m === SELF_SID) continue;
+    if (m === SELF_SID || !SID_RE.test(String(m))) continue;
     appendLine(inboxFile(m), msg); // 群发给每个成员
     try {
       mkdirSync(TRIGGERS_DIR, { recursive: true });
-      writeFileSync(join(TRIGGERS_DIR, `${m}.json`), JSON.stringify({ msgId: id, ts }), "utf8");
+      const trigTmp = join(TRIGGERS_DIR, `${m}.${process.pid}.tmp`);
+      writeFileSync(trigTmp, JSON.stringify({ msgId: id, ts }), "utf8");
+      renameSync(trigTmp, join(TRIGGERS_DIR, `${m}.json`));
     } catch (e) {
       console.error("[im-demo] group trigger:", e.message);
     }
@@ -423,6 +470,7 @@ async function conversations() {
 // ── 发送：写目标 inbox + triggers（+ 自己 inbox 镜像）───────────────────
 async function sendTo(peerSid, text, mode = "interrupt") {
   if (String(peerSid).startsWith("group:")) return sendToGroup(String(peerSid).slice(6), text, mode);
+  assertValidSid(String(peerSid));
   // 不在本机 registry → 跨设备投递（POST /messages/send，server 落库 + 目标设备拉取）
   const reg0 = readJson(REGISTRY_FILE, {});
   if (!reg0[peerSid]) return await sendToRemote(peerSid, text, mode);
@@ -441,9 +489,11 @@ async function sendTo(peerSid, text, mode = "interrupt") {
   };
   appendLine(inboxFile(peerSid), msg); // 投递给目标 agent
   try {
-    // 触发文件：目标 agent fs.watch 到 → 立即注入（即时打断）
+    // 触发文件：原子写，目标 agent fs.watch 到 → 立即注入（即时打断）
     mkdirSync(TRIGGERS_DIR, { recursive: true });
-    writeFileSync(join(TRIGGERS_DIR, `${peerSid}.json`), JSON.stringify({ msgId: id, ts }), "utf8");
+    const trigTmp = join(TRIGGERS_DIR, `${peerSid}.${process.pid}.tmp`);
+    writeFileSync(trigTmp, JSON.stringify({ msgId: id, ts }), "utf8");
+    renameSync(trigTmp, join(TRIGGERS_DIR, `${peerSid}.json`));
   } catch (e) {
     console.error("[im-demo] trigger:", e.message);
   }
@@ -497,27 +547,42 @@ setInterval(() => {
 // ── HTTP 服务 ─────────────────────────────────────────────────────────
 function sendJson(res, code, obj) {
   const body = JSON.stringify(obj);
-  res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", ...CORS });
+  res.writeHead(code, { "Content-Type": "application/json; charset=utf-8" });
   res.end(body);
 }
 
 const server = http.createServer(async (req, res) => {
+  const ch = corsHeaders(req);
   if (req.method === "OPTIONS") {
-    res.writeHead(204, CORS);
+    res.writeHead(204, ch);
     return res.end();
   }
-  const url = new URL(req.url, `http://localhost:${PORT}`);
+  const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
 
-  // 首页（前端在 god.frontend.im——源码与 runtime 的相对结构一致：../../A.core/god.frontend.im/）
+  // 首页（兼容源码与部署 runtime 两种相对路径；自动注入本机一次性 Bearer Token 给 fetch/EventSource）
   if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
     try {
-      const html = readFileSync(join(__dir, "../../A.core/god.frontend.im/index.html"));
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      const htmlCandidates = [
+        join(__dir, "../god.frontend.im/index.html"),
+        join(__dir, "../../A.core/god.frontend.im/index.html"),
+      ];
+      const htmlPath = htmlCandidates.find((p) => existsSync(p));
+      if (!htmlPath) throw new Error("index.html missing");
+      let html = readFileSync(htmlPath, "utf8");
+      const tokenScript = `<script>(function(){const t=${JSON.stringify(AUTH_TOKEN)};const _f=window.fetch.bind(window);window.fetch=function(u,o){o=Object.assign({},o);const h=new Headers(o.headers||{});if(!h.has("Authorization"))h.set("Authorization","Bearer "+t);o.headers=h;return _f(u,o);};const _ES=window.EventSource;if(_ES){window.EventSource=function(u,o){const sep=String(u).includes("?")?"&":"?";return new _ES(u+sep+"token="+encodeURIComponent(t),o);};}})();</script>`;
+      html = html.includes("</head>") ? html.replace("</head>", tokenScript + "\n</head>") : (tokenScript + html);
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       return res.end(html);
     } catch {
       res.writeHead(500);
       return res.end("index.html missing");
     }
+  }
+
+  // 所有 API / SSE 路由强制鉴权（PROPOSAL 044 Stage A：防本机/跨站 CSRF RCE）
+  if (!isAuthorized(req, url)) {
+    res.writeHead(401, { "Content-Type": "application/json; charset=utf-8", ...ch });
+    return res.end(JSON.stringify({ error: "unauthorized" }));
   }
 
   // 版本信息（源码版本 vs 运行时版本：stale=true 表示源码已改但进程未重启）
@@ -609,7 +674,7 @@ const server = http.createServer(async (req, res) => {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
-      ...CORS,
+      ...ch,
     });
     res.write(": connected\n\n");
     sseClients.add(res);
@@ -627,7 +692,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  res.writeHead(404, CORS);
+  res.writeHead(404, ch);
   res.end("not found");
 });
 
@@ -640,8 +705,9 @@ const hbTimer = setInterval(touchHeartbeat, HEARTBEAT_MS);
 setInterval(() => { reportPresenceRemote(); }, 60_000);   // 跨设备 presence 上报
 setInterval(pullRemoteMessages, 5_000);                  // 跨设备消息拉取
 
-server.listen(PORT, () => {
-  console.log(`[im-demo] listening  http://localhost:${PORT}`);
+// 2026-12-18 PROPOSAL 044 Stage A：严格绑定 127.0.0.1（禁止 0.0.0.0 暴露给局域网）
+server.listen(PORT, "127.0.0.1", () => {
+  console.log(`[im-demo] listening  http://127.0.0.1:${PORT}`);
   console.log(`[im-demo] identity   ${SELF_NAME} (${SELF_SID})`);
   console.log(`[im-demo] social dir ${SOCIAL}`);
 });

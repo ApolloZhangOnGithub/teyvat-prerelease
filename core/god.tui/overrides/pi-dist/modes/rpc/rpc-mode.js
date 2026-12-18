@@ -601,10 +601,14 @@ export async function runRpcMode(runtimeHost) {
         }
         unsubscribe?.();
         unsubscribeBackpressure?.();
-        // 2026-12-18 daemon 阶段 0：关闭 socket server + 连接
+        // 2026-12-18 daemon 阶段 0 + PROPOSAL 044 Stage A：关闭 socket server、清理连接与 stale sockPath
         try { rpcServer?.close(); } catch { /* server 已关/未开：忽略 */ }
         for (const c of connections) { try { c.destroy(); } catch { /* 连接已断：忽略 */ } }
         connections.clear();
+        responseOwner.clear();
+        if (listenMode && sockPath) {
+            try { if (fs.existsSync(sockPath)) fs.unlinkSync(sockPath); } catch { /* sock 已删：忽略 */ }
+        }
         await runtimeHost.dispose();
         detachInput();
         process.stdin.pause();
@@ -628,11 +632,7 @@ export async function runRpcMode(runtimeHost) {
             await waitForRawStdoutBackpressure();
             return;
         }
-        // daemon 阶段 0：记下命令的发起连接（响应按 id 定向回去；事件仍广播）
-        if (conn && parsed && typeof parsed === "object" && parsed.id !== undefined) {
-            responseOwner.set(parsed.id, conn);
-        }
-        // Handle extension UI responses
+        // Handle extension UI responses BEFORE recording responseOwner (otherwise leaks an entry per UI dialog)
         if (typeof parsed === "object" &&
             parsed !== null &&
             "type" in parsed &&
@@ -644,6 +644,10 @@ export async function runRpcMode(runtimeHost) {
                 pending.resolve(response);
             }
             return;
+        }
+        // daemon 阶段 0：记下命令的发起连接（响应按 id 定向回去；事件仍广播）
+        if (conn && parsed && typeof parsed === "object" && parsed.id !== undefined) {
+            responseOwner.set(parsed.id, conn);
         }
         const command = parsed;
         try {
@@ -683,8 +687,14 @@ export async function runRpcMode(runtimeHost) {
                 connections.add(sock);
                 sock.setEncoding("utf8");
                 let buf = "";
+                const MAX_RPC_LINE = 16 * 1024 * 1024;
                 sock.on("data", (chunk) => {
                     buf += chunk;
+                    if (buf.length > MAX_RPC_LINE) {
+                        buf = "";
+                        sock.destroy();
+                        return;
+                    }
                     let nl;
                     while ((nl = buf.indexOf("\n")) >= 0) {
                         const line = buf.slice(0, nl).trim();
@@ -692,14 +702,21 @@ export async function runRpcMode(runtimeHost) {
                         if (line) void handleInputLine(line, sock);
                     }
                 });
-                const drop = () => { connections.delete(sock); };
+                const drop = () => {
+                    connections.delete(sock);
+                    for (const [rid, owner] of responseOwner) {
+                        if (owner === sock) responseOwner.delete(rid);
+                    }
+                };
                 sock.on("close", drop);
                 sock.on("error", drop);
             });
             rpcServer.on("error", (e) => {
                 process.stderr.write(`[rpc-mode] listen ${sockPath} failed: ${e?.message || e}\n`);
             });
+            const prevUmask = process.umask(0o077);
             rpcServer.listen(sockPath, () => {
+                process.umask(prevUmask);
                 try { fs.chmodSync(sockPath, 0o600); } catch { /* 权限收紧失败不致命 */ }
                 process.stderr.write(`[rpc-mode] listening unix://${sockPath}\n`);
             });

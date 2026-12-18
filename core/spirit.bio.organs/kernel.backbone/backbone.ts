@@ -519,7 +519,10 @@ export function sendCustomMessage(
     {
       customType: messageType,
       content,
-      display: (globalThis as any).__genshinUIEnv ? (overrides?.isDisplayedInTUI ?? (def.render !== false)) : false,
+      // 2026-12-18 PROPOSAL 044：headless daemon Worker 虽无本地 TUI，但必须把语义 display 意图落盘/广播，
+      // 否则 attach TUI/Web 客户端重放或实时接收 custom message 时全被 display:false 静默隐藏。
+      // headless 进程本身无 TUI 渲染循环，保留 display:true 零渲染开销。
+      display: overrides?.isDisplayedInTUI ?? (def.render !== false),
       details,
     },
     {

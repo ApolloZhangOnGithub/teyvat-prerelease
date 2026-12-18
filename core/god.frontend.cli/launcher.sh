@@ -174,6 +174,7 @@ PAIMON_LIST_JS="$PAIMON_CLI/list.cjs"
 
 # Parse flags
 MODE=""
+STANDALONE=0
 ORIG=("$@")
 # genshin n [agent [msg]] — note command (before flag loop to avoid env interference)
 # 无 agent → 列出所有非 archive agent 的 notes
@@ -285,7 +286,14 @@ while [ $# -gt 0 ]; do
       fi
       # genshin -v dev-stable: use dev-stable channel
       VCHANNEL="$2"; shift; shift;;
-    --*) if [ "${ORIG[0]}" = "config" ]; then POS+=("$1"); shift; else __sync_dsk; exec node "$RUNTIME_CLI" "${ORIG[@]}"; fi;;
+    --standalone) STANDALONE=1; shift;;
+    --*)
+      case "${ORIG[0]}" in
+        config|provider|p|doctor|im|daemon|attach|update|rename|clone|c|login|logout|unbind|whoami|d|devices|sync|help|h|version|v)
+          POS+=("$1"); shift;;
+        *)
+          __sync_dsk; exec node "$RUNTIME_CLI" "${ORIG[@]}";;
+      esac;;
     *) POS+=("$1"); shift;;
   esac
 done
@@ -303,7 +311,7 @@ case "$NAME" in
   version|v)
     exec "$0" --version "$@";;
   doctor)
-    cd "$PAIMON_EXT/.." && bun "$PAIMON_CLI_TS" doctor
+    cd "$PAIMON_EXT/.." && bun "$PAIMON_CLI_TS" doctor "$@"
     exit $?;;
   config)
     # 2026-09-07：config 子命令（genshin config provider <name> --base-url <url> [--token <key>]——自动配 OpenAI 兼容 provider）
@@ -329,18 +337,22 @@ case "$NAME" in
   im)
     # [2026-09-13] IM 前端入口：--local=起本机后端（god.backend.im，:8790）+开 localhost；无参=开公网网页
     # 前端 god.frontend.im（index.html 本机版 / im.html 公网版）；后端 god.backend.im（2026-09-16 从 I.Ecosystems/im.server 迁入）
-    if [ "$2" = "--local" ]; then
+    if [ "$1" = "--local" ]; then
       IM_SRV="$PAIMON_EXT/god.backend.im/im.mjs"
       if [ ! -f "$IM_SRV" ]; then
         echo "$(_l "  god.backend.im 未部署（runtime 缺 god.backend.im/im.mjs）——先 make 部署" "  god.backend.im not deployed (runtime missing god.backend.im/im.mjs) — run make first")"
         exit 1
       fi
-      if ! curl -s --max-time 1 "http://localhost:8790/" >/dev/null 2>&1; then
-        # [2026-09-13] 经 im-daemon 启动：spawn detached + unref —— 完全脱离本终端/父进程，退出终端或 agent 退出都不会带走它
-        node "$(dirname "$IM_SRV")/im-daemon.mjs" "$IM_SRV" /tmp/im-server.log >/dev/null 2>&1
+      if ! curl -s --max-time 1 "http://127.0.0.1:8790/" >/dev/null 2>&1; then
+        # [2026-12-18] 优先用 im-daemon.mjs；缺时 setsid 直接后台拉起 im.mjs
+        if [ -f "$(dirname "$IM_SRV")/im-daemon.mjs" ]; then
+          node "$(dirname "$IM_SRV")/im-daemon.mjs" "$IM_SRV" "$PAIMON_HOME/LogData/im-server.log" >/dev/null 2>&1
+        else
+          perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- node "$IM_SRV" >> "$PAIMON_HOME/LogData/im-server.log" 2>&1 &
+        fi
         sleep 1
       fi
-      IM_URL="http://localhost:8790/"
+      IM_URL="http://127.0.0.1:8790/"
     else
       IM_URL="${IM_PUBLIC_URL:-https://sync.paimon.beer/im/}"
     fi
@@ -377,7 +389,8 @@ case "$NAME" in
       stop)
         _dp="$(_daemon_pid)"
         if [ -n "$_dp" ] && kill -0 "$_dp" 2>/dev/null; then
-          kill "$_dp" 2>/dev/null; sleep 0.3
+          kill "$_dp" 2>/dev/null
+          for _w in $(seq 1 25); do kill -0 "$_dp" 2>/dev/null || break; sleep 0.1; done
           kill -0 "$_dp" 2>/dev/null && kill -9 "$_dp" 2>/dev/null
           echo "$(_l "  teyvat daemon 已停止" "  teyvat daemon stopped")"
         else
@@ -436,9 +449,11 @@ case "$NAME" in
     fi
     _at_name=$(node --input-type=commonjs -e "try{const j=JSON.parse(require('fs').readFileSync(process.argv[1]+'/identity.json','utf8'));if(j&&j.name)console.log(j.name)}catch(e){}" "$PAIMON_HOME/IdentityData/$_at_id" 2>/dev/null)
     [ -z "$_at_name" ] && _at_name="$_at_id"
+    _at_ver=$(node --input-type=commonjs -e "try{const j=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));if(j&&j.genshin)console.log(j.genshin)}catch(e){}" "$PAIMON_HOME/agent/version.json" 2>/dev/null)
     export PAIMON_ATTACH_SID="$_at_id"
     export PAIMON_AGENT_ID="$_at_id"
     export PAIMON_AGENT_NAME="$_at_name"
+    [ -n "$_at_ver" ] && export PAIMON_CURRENT_VERSION="$_at_ver"
     # TUI 客户端（RemoteSession connect 时带 create:true → session 不在 daemon 里会自动 session_create）
     exec node "$RUNTIME_CLI" -ne -e "$PAIMON_EXT/index.ts" --session-dir "$PAIMON_HOME/SessionData/$_at_id"
     ;;
@@ -452,7 +467,7 @@ case "$NAME" in
     echo "  ─────────────────────────────────"
     SOURCE_DIR="$HOME/.local/lib/teyvat/source"
     FORCE=0
-    [ "$2" = "--force" ] || [ "$2" = "-f" ] && FORCE=1
+    [ "$1" = "--force" ] || [ "$1" = "-f" ] && FORCE=1
     # ── update 动画：spinner（git pull/clone 阶段无输出时给转圈反馈——2026-09-15 用户要求，复用 install-prerelease 模式）──
     _tt_spinner() { # $1=pid $2=label——转圈直到进程结束（带计秒，用户 2026-09-23 要求）
       local pid=$1 label="$2" chars='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠠' i=0 _t0=$(date +%s)
@@ -936,17 +951,31 @@ if [ "$MODE" = "kill" ]; then
     if [ -z "$TARGET" ]; then echo "$(_l "没有第 $NAME 个运行中的 agent" "No running agent #$NAME")"; exit 1; fi
     NAME="$TARGET"
   fi
-  # 2026-09-09 09:17（用户实测仍注销——ISSUE 155 修复在 cli.ts 是旁路，genshin k 真实路径在 launcher 内联）：
-  # 旧：ps aux | grep "genshin:.*${NAME}" 宽匹配 + NAME 未转义——短名/前缀匹配多个 agent + 取错 PID → 杀错进程
-  # → systemd user session scope 结构下连带注销整桌面（Linux；macOS launchd 隔离无此问题）。
-  # 修：精确匹配 agent 主进程标识 cmdline "genshin:<name>(main,"——绝不宽匹配、不碰其他进程。
-  # 2026-09-13：也接受 8 位 id（help 写的是 name/id/index；进程标识是 genshin:<name>(main,<id>,…)）
-  PID=$(ps -eo pid,command | grep -E "genshin:${NAME}\(main,|\(main,${NAME}," | grep -v grep | awk '{print $1}' | head -1)
+  AGENT_ID=$(node --input-type=commonjs -e "const fs=require('fs'); const list=JSON.parse(fs.readFileSync(process.argv[1],'utf8')); const n=process.argv[2]; const p=list.find(x=>x.name===n||x.id===n); if(p)console.log(p.id)" "$PLIST" "$NAME" 2>/dev/null)
+  # 2026-12-18 PROPOSAL 044 Stage A：若该 agent 在中心 daemon 中运行，走 daemon session_stop（绝不盲杀父 daemon 进程！）
+  if [ -n "$AGENT_ID" ] && [ -S "$PAIMON_HOME/RuntimeCache/daemon.sock" ]; then
+    _kdq=$(node "$PAIMON_CLI/daemon-query.cjs" "$AGENT_ID" 2>/dev/null)
+    if [ "$_kdq" = "alive" ]; then
+      if _confirm "杀掉 $NAME（daemon session）?" "Kill $NAME (daemon session)?"; then
+        node --input-type=commonjs -e "
+          const net=require('node:net');
+          const c=net.createConnection(process.argv[1]);
+          const t=setTimeout(()=>{try{c.destroy()}catch(e){};process.exit(1)},3000);
+          c.on('connect',()=>c.write(JSON.stringify({id:'k1',type:'session_stop',sid:process.argv[2]})+'\n'));
+          c.on('data',(d)=>{if(String(d).includes('\"k1\"')){clearTimeout(t);c.end();process.exit(0);}});
+          c.on('error',()=>{clearTimeout(t);process.exit(1);});
+        " "$PAIMON_HOME/RuntimeCache/daemon.sock" "$AGENT_ID" 2>/dev/null
+        rm -f "$PAIMON_HOME/RuntimeCache/$AGENT_ID/wake-restart" "$PAIMON_HOME/RuntimeCache/$AGENT_ID/restart-session.json" "$PAIMON_HOME/RuntimeCache/$AGENT_ID/detached" "$PAIMON_HOME/MemoryData/$AGENT_ID/main.pid" 2>/dev/null
+        echo "$(_l "已停止 daemon session: $NAME" "Stopped daemon session: $NAME")"
+      else
+        echo "$(_l "取消" "Cancelled")"
+      fi
+      exit 0
+    fi
+  fi
+  # 非 daemon 旧路径：精确固定串匹配 cmdline "genshin:<name>(main," 或 "(main,<id>,"（避免正则元字符如 . 误匹配）
+  PID=$(ps -eo pid=,command= | grep -F -e "genshin:${NAME}(main," -e "(main,${NAME}," | grep -v grep | awk '{print $1}' | head -1)
   if [ -z "$PID" ]; then
-    # 2026-09-25（房东实测 genshin k 1o）：原提示"没找到运行中的 1o"是误导——该 agent 明明在册，
-    # 只是处于 offline（没有运行中的进程）。先查 group-map 判定它是否已知（在册）：
-    #   在册且为 o 组 → 明确告知"已离线，无需 kill"（exit 0，这不是错误状态）
-    #   不在册 → 才是真正的"没找到"
     _KNOWN=$(node --input-type=commonjs -e "
       const fs=require('fs');
       try{
@@ -962,12 +991,7 @@ if [ "$MODE" = "kill" ]; then
     echo "$(_l "没找到运行中的 $NAME" "No running agent found: $NAME")"; exit 1
   fi
   if _confirm "杀掉 $NAME?" "Kill $NAME?"; then
-    # 杀掉 pi 进程及其父 bash launcher，清 wake-restart 防重启
     PARENT_PID=$(ps -o ppid= -p "$PID" 2>/dev/null | tr -d ' ')
-    # 2026-09-07（ISSUE 139）：kill 分支补 T/Z 残留处理（对齐 ISSUE 133 启动锁判定）——
-    # Ctrl+C/Ctrl+Z 遗留的 stopped(T)/僵尸(Z) 进程对 SIGTERM 无效：裸 kill 报"已杀掉"但进程没死
-    # （用户实测 Linux：genshin k 反复杀 smart-linux-lifer-helper-008 每次都报已杀掉、进程一直在）。
-    # T/Z → TERM 先行 + KILL 兜底；正常进程仍 TERM。
     PSTAT=$(ps -o stat= -p "$PID" 2>/dev/null | tr -d ' ')
     case "$PSTAT" in
       *Z*)
@@ -977,22 +1001,26 @@ if [ "$MODE" = "kill" ]; then
       *)
         kill "$PID" 2>/dev/null;;
     esac
-    # 父 launcher 同步清理（若也是残留则同法兜底）
-    if [ -n "$PARENT_PID" ]; then
-      PPSTAT=$(ps -o stat= -p "$PARENT_PID" 2>/dev/null | tr -d ' ')
-      case "$PPSTAT" in
-        *Z*) kill -9 "$PARENT_PID" 2>/dev/null;;
-        *T*) kill -TERM "$PARENT_PID" 2>/dev/null; sleep 0.4; kill -KILL "$PARENT_PID" 2>/dev/null;;
-        *)   kill "$PARENT_PID" 2>/dev/null;;
+    # 父进程安全校验：仅当 PARENT_PID > 1 且确认为 launcher.sh / genshin-launcher.snapshot.sh 时才清理（绝不杀 daemon.cjs / shell / systemd）
+    if [ -n "$PARENT_PID" ] && [ "$PARENT_PID" -gt 1 ] 2>/dev/null; then
+      PCMD=$(ps -o command= -p "$PARENT_PID" 2>/dev/null)
+      case "$PCMD" in
+        *launcher.sh*|*genshin-launcher.snapshot.sh*)
+          PPSTAT=$(ps -o stat= -p "$PARENT_PID" 2>/dev/null | tr -d ' ')
+          case "$PPSTAT" in
+            *Z*) kill -9 "$PARENT_PID" 2>/dev/null;;
+            *T*) kill -TERM "$PARENT_PID" 2>/dev/null; sleep 0.4; kill -KILL "$PARENT_PID" 2>/dev/null;;
+            *)   kill "$PARENT_PID" 2>/dev/null;;
+          esac;;
       esac
     fi
-    # 找对应的 agent id 清文件
-    AGENT_ID=$(echo "$NAME" | node --input-type=commonjs -e "const fs=require('fs'); const list=JSON.parse(fs.readFileSync('$PLIST','utf8')); const n=process.argv[1]; const p=list.find(x=>x.name===n||x.id===n); if(p)console.log(p.id)" "$NAME" 2>/dev/null)
     if [ -n "$AGENT_ID" ]; then
       rm -f "$PAIMON_HOME/RuntimeCache/$AGENT_ID/wake-restart" 2>/dev/null
-      rm -f "$PAIMON_HOME/RuntimeCache/$AGENT_ID/restart-session.json" 2>/dev/null  # 2026-09-04 kill 时清 session 恢复标记（重 genshin 全新开始）
+      rm -f "$PAIMON_HOME/RuntimeCache/$AGENT_ID/restart-session.json" 2>/dev/null
       rm -f "$PAIMON_HOME/MemoryData/$AGENT_ID/main.pid" 2>/dev/null
-      rm -f "$PAIMON_HOME/RuntimeCache/$AGENT_ID/detached" 2>/dev/null  # 2026-08-20 kill 时清除 detach 标记（下次启动回 TUI）
+      rm -f "$PAIMON_HOME/RuntimeCache/$AGENT_ID/main.pid" 2>/dev/null
+      rm -rf "$PAIMON_HOME/RuntimeCache/$AGENT_ID/main.lock" 2>/dev/null
+      rm -f "$PAIMON_HOME/RuntimeCache/$AGENT_ID/detached" 2>/dev/null
     fi
     echo "$(_l "已杀掉 $NAME" "Killed $NAME")"
   else
@@ -1318,7 +1346,7 @@ case "$MODE" in
     #   没有 live session 且无旧实例在跑 → daemon session_create（attach create:true）+ TUI 客户端。
     #   旧 launcher 实例在跑（非 daemon，不能多窗口）→ 不杀它，落到下面老路径（提示已在前台运行中）。
     #   特例：PAIMON_HEADLESS_DAEMON=1（/h 转后台的 headless 守护实例）→ 不走这里（保留 headless 路径）
-    if [ "${PAIMON_HEADLESS_DAEMON:-}" != "1" ] && [ -S "$PAIMON_HOME/RuntimeCache/daemon.sock" ]; then
+    if [ "${STANDALONE:-0}" != "1" ] && [ "${PAIMON_HEADLESS_DAEMON:-}" != "1" ] && [ -S "$PAIMON_HOME/RuntimeCache/daemon.sock" ]; then
       _dq=$(node "$PAIMON_CLI/daemon-query.cjs" "$ID" 2>/dev/null)
       if [ "$_dq" = "alive" ]; then
         exec bash "$_snap" attach "$ID"
@@ -1395,8 +1423,11 @@ case "$MODE" in
     _UPCHK="$EXT_DIR/god.frontend.cli/update-check.sh"
     [ -x "$_UPCHK" ] && bash "$_UPCHK" </dev/null >/dev/null 2>&1 &
     cleanup() {
-      rm -rf "$LOCKDIR" 2>/dev/null
-      rm -f "$PIDFILE"
+      # 2026-12-18 PROPOSAL 044 Stage A：仅当锁仍属当前 $$ 时才释放，防 /h 交接时竞态误删新后台进程锁
+      if [ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ]; then
+        rm -rf "$LOCKDIR" 2>/dev/null
+        rm -f "$PIDFILE"
+      fi
       # 2026-09-13：进程标题早已从 pim: 改为 genshin:——旧写法计数恒 0 → 每次任意 agent 退出都把 19223（steam gomoku 服务器）端口进程杀掉，其他 agent 还在跑也被杀
       _pim_count=$(ps aux 2>/dev/null | grep '[g]enshin:' | wc -l | tr -d ' ')
       # 2026-09-07（cross-device-communication-testor-01 报告）：精简 Linux server（容器/minimal）无 lsof → 此处 command not found 污染所有 agent 退出路径。
@@ -1614,6 +1645,7 @@ case "$MODE" in
           echo "$(_l "已转入后台运行（headless）。agent 继续工作，终端已释放。" "Moved to background (headless). Agent keeps working, terminal released.")"
           rm -rf "$LOCKDIR" 2>/dev/null
           rm -f "$PIDFILE" 2>/dev/null
+          trap - EXIT
           # 2026-09-14（ISSUE 262）：同 attach 分支——re-exec 用已解析的 $NAME，避免序号参数在
           # agent 退出后编号位移、落到别的 agent（把别的 agent 拉成后台）。
           PAIMON_HEADLESS_DAEMON=1 perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- bash "$_snap" "$NAME" >/dev/null 2>&1 &

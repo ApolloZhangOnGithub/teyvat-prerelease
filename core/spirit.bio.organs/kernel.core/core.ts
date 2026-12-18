@@ -28,6 +28,7 @@ import { homedir } from "node:os";
 import { DIRS, IS_DEV } from "#paths";
 import { personId } from "../kernel.heart/heart-state.ts"; // 从 process.title 解析 agent id（__genshinPersonId 全局变量由 metaconsciousness 才赋值，core.ts 过滤链可能先执行）
 import * as rt from "#kernel_ribosome";
+import { registerMessageRenderers } from "#tui_renderers";
 
 // ── func 静态登记表（新增 func：在 spirit.bio.organs 建文件夹 + promotor.dna 声明 + 这里加一行）──
 // 入口 = 该 func 真正带 default(pi) 的文件，不再要空壳 index.ts。
@@ -120,11 +121,30 @@ export default function kernelMain(pi: ExtensionAPI) {
   // （实测：不加这个 guard，attach TUI 的 heart session_start 会把 daemon 子进程当「旧主进程」杀掉 → session 死亡）
   if (process.env.PAIMON_ATTACH_SID) {
     try {
+      const attachId = process.env.PAIMON_ATTACH_SID;
+      const attachName = process.env.PAIMON_AGENT_NAME || attachId;
+      // 初始化只读视觉全局变量（不写磁盘/不写 main.pid/不杀进程），确保 Footer / StateBar / 标题栏与自定义消息完整渲染
+      (globalThis as any).__genshinPersonId = attachId;
+      (globalThis as any).__genshinPersonName = attachName;
+      (globalThis as any).__genshinPersonDir = join(homedir(), ".teyvat/MemoryData", attachId);
+      (globalThis as any).__genshinRuntimeDir = join(homedir(), ".teyvat/RuntimeCache", attachId);
+      (globalThis as any).__genshinSessionDir = join(homedir(), ".teyvat/SessionData", attachId);
+      try {
+        const settingsPath = userFile("settings.json");
+        if (existsSync(settingsPath)) {
+          const s = JSON.parse(readFileSync(settingsPath, "utf8"));
+          (globalThis as any).__genshinLang = s.lang === "zh" ? "zh" : "en";
+        }
+      } catch (e) { (globalThis as any).__genshinLang = "en"; }
+      try {
+        process.title = `genshin:${attachName}(attach,${attachId},tui)`;
+      } catch (e) { /* 标题设置失败不影响 attach */ }
       (globalThis as any).__genshinSendCustomMessage = (type: string, content: string, details?: unknown, overrides?: any) => {
         try { sendCustomMessage(pi, type, content, details, overrides); } catch (e) { console.error("[kernel.core] attach sendCustomMessage: " + ((e as any)?.message || e)); }
       };
+      registerMessageRenderers(pi);
       registerGodCommands(pi);
-      console.error("[kernel.core] attach client mode (PAIMON_ATTACH_SID=" + process.env.PAIMON_ATTACH_SID + ") → 仅注册 god 命令，跳过器官装配");
+      console.error("[kernel.core] attach client mode (PAIMON_ATTACH_SID=" + attachId + ") → 注册渲染器与 god 命令，跳过器官装配");
     } catch (e) { console.error("[kernel.core] attach init: " + ((e as any)?.message || e)); }
     return;
   }

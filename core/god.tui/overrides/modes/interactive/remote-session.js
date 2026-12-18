@@ -13,6 +13,7 @@ import net from "node:net";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { getFrontendToolRenderer, getFrontendMessageRenderer } from "./components/tool-renderers.js";
 
 const PAIMON_HOME = process.env.PAIMON_HOME || path.join(os.homedir(), ".teyvat");
 const DAEMON_SOCK = path.join(PAIMON_HOME, "RuntimeCache", "daemon.sock");
@@ -157,8 +158,20 @@ class RemoteSession {
       return;
     }
 
-    // session 生命周期通知
+    // session 生命周期通知（含 full-reboot 无感重启）
+    if (obj.type === "session_restarting") {
+      this._isAgentRunActive = false;
+      this._notifyListeners(obj);
+      return;
+    }
+    if (obj.type === "session_ready") {
+      void this._onAttached(obj).then(() => {
+        this._notifyListeners(obj);
+      });
+      return;
+    }
     if (obj.type === "session_stopped" || obj.type === "session_exited") {
+      this._isAgentRunActive = false;
       this._notifyListeners({ type: "session_stopped", ...obj });
       return;
     }
@@ -169,10 +182,14 @@ class RemoteSession {
       return;
     }
 
-    // agent 事件（attach 后的 RPC 事件流）—— 2026-12-18：全量转发（之前白名单漏了 agent_settled/turn_start/turn_end/queue_update…）
+    // agent 事件（attach 后的 RPC 事件流）—— 2026-12-18：全量转发 + 同步维护 _messages 与 _isAgentRunActive
     if (typeof obj.type === "string") {
       if (obj.type === "agent_start") this._isAgentRunActive = true;
       if (obj.type === "agent_end" || obj.type === "agent_settled") this._isAgentRunActive = false;
+      if (obj.type === "message_end" && obj.message) {
+        this._messages.push(obj.message);
+        this.agent.state.messages = this._messages;
+      }
       this._notifyListeners(obj);
       return;
     }
@@ -246,14 +263,26 @@ class RemoteSession {
     this._send({ type: "abort" });
   }
 
-  /** 获取上下文用量 */
+  /** 获取上下文用量（从最新 assistant usage 计算真实 promptTokens，而非用 messageCount 充数） */
   getContextUsage() {
-    return this._state ? { totalTokens: this._state.messageCount || 0 } : { totalTokens: 0 };
+    const contextWindow = (this.model && this.model.contextWindow) || 0;
+    const msgs = this._messages || [];
+    let tokens = 0;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (m && m.role === "assistant" && m.usage) {
+        const u = m.usage;
+        const t = (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
+        if (t > 0) { tokens = t; break; }
+      }
+    }
+    const percent = contextWindow > 0 ? Math.min(100, (tokens / contextWindow) * 100) : 0;
+    return { tokens, totalTokens: tokens, contextWindow, percent };
   }
 
-  /** 获取工具定义 */
+  /** 获取工具定义（优先返回纯前端渲染器，确保 attach TUI 完整渲染 Execute/Social/Amem/Wait/Hibernate 等自定义卡片） */
   getToolDefinition(name) {
-    return this._toolDefinitions.get(name);
+    return getFrontendToolRenderer(name) || this._toolDefinitions.get(name);
   }
 
   /** 压缩（远程模式不支持本地 compact，返回空） */
@@ -344,6 +373,10 @@ class RemoteSession {
   setAutoCompactionEnabled() {}
   setAutoRetryEnabled() {}
   abortRetry() {}
+  abortBash() {}
+  abortBranchSummary() {}
+  abortCompaction() {}
+  bindExtensions() {}
   setSteeringMode() {}
   setFollowUpMode() {}
   async reload() {}
@@ -361,6 +394,14 @@ class RemoteSessionManager {
   }
   getCwd() { return this._cwd; }
   getSessionId() { return this._sid; }
+  // 2026-12-18 PROPOSAL 044：补齐 footer.js:269 等调用的 sessionManager 方法（缺失 getSessionName 曾导致每帧 TypeError 吞掉整个 Footer）
+  getSessionName() { return (this._rs && this._rs._state && this._rs._state.sessionName) || undefined; }
+  getLeafId() {
+    const msgs = (this._rs && this._rs._messages) || [];
+    return msgs.length > 0 ? "rm-" + (msgs.length - 1) : null;
+  }
+  usesDefaultSessionDir() { return false; }
+  appendLabelChange() {}
   // 2026-12-18：get_state 返回了 sessionFile —— 必须给回去，否则 _replayPreviousSession 的 curSessionFile 排除失效
   // （返回 null 时：排除不了当前 session 文件 → 把当前 session 自己也当「旧 session」重放 → 重复渲染「一坦」）
   getSessionFile() { return (this._rs && this._rs._state && this._rs._state.sessionFile) || null; }
@@ -401,7 +442,13 @@ class RemoteSessionRuntime {
     remoteSession.sessionManager = new RemoteSessionManager(remoteSession._sid, remoteSession);
     remoteSession.settingsManager = services.settingsManager;
     remoteSession.modelRegistry = services.modelRegistry;
-    remoteSession.extensionRunner = services.extensionRunner || null;
+    const rawRunner = services.extensionRunner || null;
+    // 2026-12-18 PROPOSAL 044：包装 getMessageRenderer，命中纯前端渲染表兜底（覆盖 social-message/cmd-done/continuous-resume 等全部 17 种）
+    if (rawRunner && typeof rawRunner.getMessageRenderer === "function") {
+      const origGetRenderer = rawRunner.getMessageRenderer.bind(rawRunner);
+      rawRunner.getMessageRenderer = (type) => origGetRenderer(type) || getFrontendMessageRenderer(type);
+    }
+    remoteSession.extensionRunner = rawRunner;
     remoteSession.resourceLoader = services.resourceLoader || null;
   }
   get session() { return this._session; }

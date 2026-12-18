@@ -428,6 +428,7 @@ while IFS= read -r -d '' js; do
   node --check "$js" 2>/dev/null || { err "syntax error: ${js##*/}"; GATE_BAD=1; }
 done < <(find "$OVERRIDES" -name "*.js" ! -name "*.bak" -print0 2>/dev/null)
 node --check "$IMPL/god.tui/ui_elements/blocks_nongod.js" 2>/dev/null || { err "syntax error: blocks_nongod.js"; }
+node --check "$IMPL/god.tui/ui_elements/tool-renderers.js" 2>/dev/null || { err "syntax error: tool-renderers.js"; }
 
 # overrides 实体拷贝进 pi dist（cp -f，不是 symlink——symlink 会让 Node 按真实路径解析
 # relative import，从 source 树找依赖，路径就断了）
@@ -436,6 +437,7 @@ _override() {
   cp -f "$1" "$2" 2>/dev/null || { echo -e "  ${RED}COPY FAIL${R}  $1 → $2"; LINK_FAIL=1; }
 }
 _override "$IMPL/god.tui/ui_elements/blocks_nongod.js" "$PI_DIST/modes/interactive/components/blocks_nongod.js"
+_override "$IMPL/god.tui/ui_elements/tool-renderers.js" "$PI_DIST/modes/interactive/components/tool-renderers.js"
 _override "$IMPL/god.tui/ui_elements/env.js" "$PI_DIST/modes/interactive/components/env.js"
 _override "$IMPL/god.tui/overrides/pi-tui/components/custom-message.js" "$PI_DIST/modes/interactive/components/custom-message.js"
 
