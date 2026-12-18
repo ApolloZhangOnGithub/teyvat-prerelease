@@ -504,7 +504,10 @@ let _lastBgHash = ""; // @ 缓存:避免相同输出重复占用 context
         // 2026-09-13（用户拍板“自守护”）:【B】headless detached 进程不在 launcher 守护循环里——
         // full-reboot exit 后无人拉起 = 死亡（21:27 support 自重启后掉线实证）。
         // headless 模式下先 spawn 接续者（同 session-dir/fifo/日志，detached——新进程加载新代码）再退出。
-        if (process.env.PAIMON_HEADLESS_DAEMON === "1") {
+        // 2026-12-18：daemon session（PAIMON_RPC_LISTEN 有值）→ 不 spawnBg、不删 wake-restart ——
+        // daemon.cjs 检测 wake-restart nonce 变了会 respawn 子进程（保留已 attach 的 conns）
+        const _inDaemonSession = !!process.env.PAIMON_RPC_LISTEN;
+        if (process.env.PAIMON_HEADLESS_DAEMON === "1" && !_inDaemonSession) {
           try {
             const spawnBg = (globalThis as any).__genshinSpawnHeadlessBg;
             if (typeof spawnBg === "function") {

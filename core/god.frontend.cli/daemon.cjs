@@ -167,7 +167,7 @@ function createSession(opts) {
   }
   if (fd) { try { fs.closeSync(fd); } catch (e) { log("close fd failed: " + ((e && e.message) || e)); } }
 
-  const s = { sid, name, cwd, sock, child, childConn: null, conns: new Set(), createdAt: Date.now(), status: "starting" };
+  const s = { sid, name, cwd, sock, child, childConn: null, conns: new Set(), createdAt: Date.now(), status: "starting", lastNonce: (() => { try { return fs.readFileSync(path.join(PAIMON_HOME, "RuntimeCache", sid, "wake-restart"), "utf8").trim(); } catch (e) { return ""; } })() };
   sessions.set(sid, s);
   rememberKnown(sid, name, cwd);
   log(`session_create ${sid} (${name}) pid=${child.pid}`);
@@ -175,6 +175,22 @@ function createSession(opts) {
   child.on("exit", (code, sig) => {
     log(`session ${sid} child exit code=${code} signal=${sig}`);
     if (sessions.get(sid) === s) {
+      // 2026-12-18：daemon session 下 full-reboot（executes.ts 写 wake-restart nonce + exit）——
+      // launcher 不在场，nonce 无人消费 → 这里检测 nonce 变了就 respawn 子进程（保留已 attach 的 conns）
+      let curNonce = "";
+      try { curNonce = fs.readFileSync(path.join(PAIMON_HOME, "RuntimeCache", sid, "wake-restart"), "utf8").trim(); } catch (e) { /* 无 */ }
+      if (curNonce && curNonce !== s.lastNonce) {
+        log(`session ${sid} wake-restart nonce → respawn (${curNonce})`);
+        const oldConns = s.conns;
+        sessions.delete(sid);
+        createSession({ sid, name: s.name, cwd: s.cwd }).then((r) => {
+          if (!r.ok) { log(`session ${sid} respawn failed: ${r.error}`); return; }
+          const ns = sessions.get(sid);
+          if (ns) { for (const c of oldConns) ns.conns.add(c); }
+          log(`session ${sid} respawned pid=${ns && ns.child && ns.child.pid}`);
+        });
+        return;
+      }
       s.status = "exited";
       for (const c of s.conns) sendJson(c, { type: "session_exited", sid, code, signal: sig });
     }
