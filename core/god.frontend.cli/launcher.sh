@@ -416,9 +416,11 @@ case "$NAME" in
     # name|sid → sid（同 list.cjs 源：plist.json 非 archive）
     _at_id=$(node --input-type=commonjs -e "
       const fs=require('fs');
-      const list=JSON.parse(fs.readFileSync('$PLIST','utf8')).filter(x=>!x.archived);
+      const all=JSON.parse(fs.readFileSync('$PLIST','utf8'));
       const arg=process.argv[1];
-      const hit=list.find(x=>x.id===arg||x.name===arg);
+      const na=all.filter(x=>!x.archived);
+      // 非 archive 优先；找不到再允许 archived 按 id 匹配（genshin <name> 已确认过的 agent 走 attach 时不再拦）
+      const hit=na.find(x=>x.id===arg||x.name===arg)||all.find(x=>x.id===arg);
       if(hit) console.log(hit.id);
     " "$_at_target" 2>/dev/null)
     if [ -z "$_at_id" ]; then
@@ -1311,13 +1313,35 @@ case "$MODE" in
   *)
     LOCKDIR="$RUNTIME_DIR/main.lock"
     PIDFILE="$RUNTIME_DIR/main.pid"
-    # [2026-12-18] PROPOSAL 043：这个 agent 已有 daemon session（alive）→ 直接当 TUI 客户端 attach
-    # （之前 genshin <name> 只看 main.lock，daemon 里的 agent 会被当「没在跑」再起一个 launcher 实例 → 冲突）
-    if [ -S "$PAIMON_HOME/RuntimeCache/daemon.sock" ]; then
+    # [2026-12-18] PROPOSAL 043 阶段 3：daemon 优先 —— `genshin <name>` 直接进入（不再需要 attach 命令）
+    #   1) 该 agent 已有 daemon session（alive）→ TUI 客户端
+    #   2) 旧 launcher 实例（TUI / headless）在跑 → 接管：停旧实例 + 清锁 + 清 detached → 走 daemon
+    #   3) 没在跑 → daemon session_create（attach 带 create:true）+ TUI 客户端
+    #   特例：PAIMON_HEADLESS_DAEMON=1（/h 转后台的 headless 守护实例）→ 不走这里（保留 headless 路径）
+    if [ "${PAIMON_HEADLESS_DAEMON:-}" != "1" ] && [ -S "$PAIMON_HOME/RuntimeCache/daemon.sock" ]; then
       _dq=$(node "$PAIMON_CLI/daemon-query.cjs" "$ID" 2>/dev/null)
       if [ "$_dq" = "alive" ]; then
         exec bash "$_snap" attach "$ID"
       fi
+      # 旧 launcher 实例还在跑？→ 接管（停旧实例）
+      if [ -f "$PIDFILE" ]; then
+        _oldd=$(cat "$PIDFILE" 2>/dev/null)
+        if [ -n "$_oldd" ] && kill -0 "$_oldd" 2>/dev/null; then
+          echo "$(_l "接管 $NAME —— 停止旧实例（PID $_oldd）…" "Taking over $NAME — stopping old instance (PID $_oldd)…")"
+          _opg=$(ps -o pgid= -p "$_oldd" 2>/dev/null | tr -d ' ')
+          if [ -n "$_opg" ]; then kill -TERM -- "-$_opg" 2>/dev/null; fi
+          kill -TERM "$_oldd" 2>/dev/null
+          for _i in $(seq 1 40); do kill -0 "$_oldd" 2>/dev/null || break; sleep 0.1; done
+          if kill -0 "$_oldd" 2>/dev/null; then
+            [ -n "$_opg" ] && kill -KILL -- "-$_opg" 2>/dev/null
+            kill -KILL "$_oldd" 2>/dev/null
+          fi
+          sleep 0.2
+        fi
+        rm -rf "$LOCKDIR" 2>/dev/null
+        rm -f "$PIDFILE" "$RUNTIME_DIR/detached" 2>/dev/null
+      fi
+      exec bash "$_snap" attach "$ID"
     fi
     # 原子锁：mkdir 在 Unix 上天然原子，避免 check-then-write 竞态
     if ! mkdir "$LOCKDIR" 2>/dev/null; then
