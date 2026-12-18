@@ -30,7 +30,7 @@ const ocr = createOcrEngine()!;
 const ax = createAxEngine();
 
 // 2026-09-07 用户定稿：图片可由当前（视觉）模型直接看——图作为 image 块注入上下文（非 VL/OCR 外部通道）。
-// 检测当前模型是否支持图片：模型配置 input 含 "image"（如 deepseek-v4-flash-vision-exp）；否则提示切换视觉模型。
+// 检测当前模型是否支持图片：模型配置 input 含 "image"（如 deepseek-flash）；否则提示切换视觉模型。
 const IMAGE_MIME: Record<string, string> = {
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
 };
@@ -182,7 +182,7 @@ export default function (pi: ExtensionAPI) {
           const model = currentModel(_ctx);
           if (!isVisionModel(model)) {
             const mid = model?.id ?? model?.model ?? "?";
-            return { content: [{ type: "text", text: i18n(`当前模型 ${mid} 不支持看图（非视觉模型）。请先用 /m 切换到视觉模型（如 deepseek-v4-flash-vision-exp），再用 Eyes(action:'native') 注入图片。`, `Current model ${mid} does not support images (not a vision model). Switch to a vision model via /m (e.g. deepseek-v4-flash-vision-exp) first, then Eyes(action:'native') to embed the image.`) }], details: {}, isError: true };
+            return { content: [{ type: "text", text: i18n(`当前模型 ${mid} 不支持看图（非视觉模型）。请先用 /m 切换到视觉模型（如 deepseek-flash），再用 Eyes(action:'native') 注入图片。`, `Current model ${mid} does not support images (not a vision model). Switch to a vision model via /m (e.g. deepseek-flash) first, then Eyes(action:'native') to embed the image.`) }], details: {}, isError: true };
           }
           try {
             const ext = p.path.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1];

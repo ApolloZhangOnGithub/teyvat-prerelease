@@ -22,7 +22,7 @@ export class DeepSeekSearchBackend implements SearchBackend {
         method: "POST",
         headers: { "Content-Type": "application/json", "Authorization": `Bearer ${this.apiKey}` },
         body: JSON.stringify({
-          model: "deepseek-v4-flash",
+          model: "deepseek-flash",
           input: query,
           tools: [{ type: "web_search" }],
         }),

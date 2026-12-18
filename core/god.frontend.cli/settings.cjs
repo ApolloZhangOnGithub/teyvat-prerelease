@@ -23,17 +23,17 @@ const save = () => {
 };
 
 // ── setting definitions ──
-const MODELS = ['deepseek-v4-flash', 'deepseek-v4-flash-vision-exp', 'deepseek-v4-pro', 'Qwen3.8-27B']; // 2026-09-07：默认 flash 在前（首次默认）+ vision-exp 加入；2026-08-18 加本地 qwen
+const MODELS = ['deepseek-flash', 'deepseek-v4-pro', 'Qwen3.8-27B']; // 2026-12-17：deepseek 旧 id（v4-flash / vision-exp）已退役，官方现行 deepseek-flash（V4.1-Flash-1214，带视觉）；2026-08-18 加本地 qwen
 
 // 2026-09-07 用户：默认模型要实际有效（不硬编码 fallback）——读 models.json 真实可用模型，flash 优先，无则取实际第一个
 function actualDefaultModel() {
   try {
     const m = JSON.parse(fs.readFileSync(path.join(PAIMON_HOME, 'config/models.json'), 'utf8'));
     const ds = m.providers?.deepseek?.models || [];
-    if (ds.find(x => x.id === 'deepseek-v4-flash')) return 'deepseek-v4-flash';
+    if (ds.find(x => x.id === 'deepseek-flash')) return 'deepseek-flash';
     if (ds.length > 0) return ds[0].id;
   } catch (e) { /* models.json 缺失时落兜底 */ }
-  return 'deepseek-v4-flash';
+  return 'deepseek-flash';
 }
 
 function getItems() {

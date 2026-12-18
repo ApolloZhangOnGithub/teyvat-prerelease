@@ -1028,17 +1028,17 @@ ENDPATCH
     node "$_patch_readimg" "$_read_js"
   fi
 
-  # patch model-resolver.js: deepseek provider 首次安装默认模型 pro → flash（2026-09-07 用户定稿：首次装 teyvat 默认 deepseek-v4-flash）
+  # patch model-resolver.js: deepseek provider 首次安装默认模型 pro → flash（2026-09-07 用户定稿；2026-12-17 用户调目录：默认改 deepseek-flash = V4.1-Flash-1214）
   _mr_js="$PI_DIST/core/model-resolver.js"
   if [ -f "$_mr_js" ]; then
     _patch_mr="$_SCRATCH/patch-model-resolver.cjs"
     cat > "$_patch_mr" <<'ENDPATCH'
 const fs = require('fs');
 let src = fs.readFileSync(process.argv[2], 'utf8');
-const oldLine = 'deepseek: "deepseek-v4-pro",';
-const newLine = 'deepseek: "deepseek-v4-flash",  // teyvat patch 2026-09-07: 首次安装默认 flash（原 v4-pro）';
-if (src.includes(oldLine)) {
-  src = src.split(oldLine).join(newLine);
+// teyvat patch 2026-12-17：deepseek 默认 = deepseek-flash（V4.1-Flash-1214）。旧行（stock 的 v4-pro / 旧 patch 的 v4-flash）都改过来。
+const re = /(\s*)deepseek:\s*"deepseek-(?:v4-pro|v4-flash)",[^\n]*/;
+if (re.test(src)) {
+  src = src.replace(re, '$1deepseek: "deepseek-flash",  // teyvat patch 2026-12-17: 默认 DeepSeek V4.1 Flash（旧 id 已退役）');
   fs.writeFileSync(process.argv[2], src);
   console.log('patch-model-resolver-ok');
 } else {

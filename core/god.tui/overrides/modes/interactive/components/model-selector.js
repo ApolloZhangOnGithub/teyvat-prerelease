@@ -266,9 +266,8 @@ export class ModelSelectorComponent extends Container {
             // （原实现把 baseUrl 硬编码成 openrouter——一旦启用 bigmodel/deepseek，请求会打到错误的端点）
             const base = inherit[prov] || this.MODELSDEV_ENDPOINTS?.[prov] || {};
             for (const mdModel of Object.values(mdProv.models)) {
-                // 2026-09-24（用户）：deepseek-flash 是 models.dev 的重复 id（registry 里是 deepseek-v4-flash），排除避免两套 id 混淆；
+                // 2026-12-17（用户调目录）：deepseek catalog 已改用官方 deepseek-flash → 不再排除（catalog 已有同名 id，下方 seen 去重自然跳过）。
                 // xiaomi 只保留 mimo-v2.6 两个（过滤 tts 那些，用户只用 v2.6）。
-                if (prov === "deepseek" && mdModel.id === "deepseek-flash") continue;
                 if (prov === "xiaomi" && !/^mimo-v2\.6/.test(mdModel.id)) continue;
                 const fullId = mdModel.id; // models.dev 的 id 自带子前缀（openrouter: z-ai/glm-5.3；zhipuai: glm-5.3）
                 const key = `${prov}::${fullId}`;
