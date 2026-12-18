@@ -131,6 +131,9 @@ function createSession(opts) {
     PAIMON_EXT: EXT_DIR,
     PAIMON_AGENT_ID: sid,
     PAIMON_AGENT_NAME: name,
+    // 2026-12-18（debug-01 review 发现）：daemon 子进程无 TTY（stdio: ignore/fd/fd）→ heart.ts 60s 孤儿检测
+    // （ps tty="??" → ctx.shutdown）会把它杀掉。设 PAIMON_HEADLESS_DAEMON=1 跳过孤儿检测（headless 守护同款）。
+    PAIMON_HEADLESS_DAEMON: "1",
     PAIMON_RPC_LISTEN: "unix://" + sock,
     PI_CODING_AGENT_SESSION_DIR: path.join(PAIMON_HOME, "sessions"),
   });

@@ -396,6 +396,10 @@ case "$NAME" in
       *)
         echo "  usage: genshin daemon start|stop|status"; exit 1;;
     esac;;
+  attach)
+    # [2026-12-18] PROPOSAL 043 阶段 2 第一步：daemon 轻量终端客户端（genshin attach <name|sid> [--create]）
+    node "$PAIMON_CLI/attach.cjs" "$@"
+    exit $?;;
   sync)
     # [云同步已废弃 2026-09-05，PROPOSAL 036 替代] agent 单机存活，不做跨机状态同步；代码保留不删。
     echo "$(_l "  云同步已废弃（agent 单机存活，机间走 social 通讯）。" "  Cloud sync deprecated (agents live per-machine; cross-device via social).")"
