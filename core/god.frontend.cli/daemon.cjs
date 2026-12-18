@@ -232,6 +232,13 @@ async function handleClientMessage(conn, line, st) {
   if (type === "attach" || type === "subscribe") {
     const sid = String(msg.sid || "");
     let s = sessions.get(sid);
+    // 2026-12-18：旧 session（exited）还在 map 里 → attach create:true 时先删掉重建
+    // （否则 attach 到死 session：命令全报 session not running，又因为 sessions.has(sid) 挡住了 createSession）
+    if (s && s.status !== "running" && msg.create) {
+      log(`attach: session ${sid} status=${s.status} → recreate (create:true)`);
+      sessions.delete(sid);
+      s = undefined;
+    }
     // 2026-12-18：attach 可直接带 create:true —— session 不在时先 session_create 再 attach（客户端一条命令搞定）
     if (!s && msg.create) {
       const k = known.get(sid);
