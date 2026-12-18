@@ -31,8 +31,10 @@ function _urgentContextNote(): string {
     const api = typeof g.api_ratio === "number" ? g.api_ratio : null;
     // 2026-09-16（用户定稿）：去掉 est——只保留 api（活对话窗口 = 记忆，唯一口径）。
     if (api === null || api < 95) return "";
-    return i18n(`\n\n[URGENT] context 使用已达 ${api.toFixed(1)}%，距离 API 限制极近。你必须立即执行 amem archive 清理记忆再做其他任何事。不要忽略。`,
-      `\n\n[URGENT] context usage at ${api.toFixed(1)}%, dangerously close to API limit. You MUST immediately run amem archive to free memory before doing anything else. Do NOT ignore this.`);
+    // ISSUE 288（2026-12-18）：95%+ URGENT 提醒改为走 before_agent_start 的尾部 message 注入（不拼进 systemPrompt），
+    // 避免动态小数 `${api.toFixed(1)}%` 在窗口最贵区间每轮破坏 KV 前缀缓存。
+    return i18n(`[URGENT] context 使用已达 ${api.toFixed(1)}%，距离 API 限制极近。你必须立即执行 amem archive 清理记忆再做其他任何事。不要忽略。`,
+      `[URGENT] context usage at ${api.toFixed(1)}%, dangerously close to API limit. You MUST immediately run amem archive to free memory before doing anything else. Do NOT ignore this.`);
   } catch (e) { console.error("[spirit.bio.organs/kernel.heart/heart.ts] " + ((e as any)?.message || e)); return ""; }
 }
 import { sendCustomMessage, messageTriggersTurn } from "#kernel_backbone";
@@ -111,6 +113,11 @@ export default function (pi: ExtensionAPI) {
     // agent loop 启动 → heart 必须在 working。
     // 否则 resting 的 countdownTimer 不会被 clearInterval，导致状态闪烁。
     if (heartState() !== "working" && heartState() !== "hibernated") {
+      // ISSUE 288：_flushBatch 提前跑 before_agent_start 时，若正处于 resting（wait 中收到后台 cmd-done 等系统唤醒），
+      // 同步标记 __genshinWaitReason="system"，保持与 message_start 唤醒路径完全一致的 wait 退出语义。
+      if (heartState() === "resting" && !(globalThis as any).__genshinWaitReason) {
+        (globalThis as any).__genshinWaitReason = "system";
+      }
       transition({ kind: "working" });
       resetLimits();
     }
@@ -126,8 +133,11 @@ export default function (pi: ExtensionAPI) {
         _frozenHeartSystemPrompt = "";
       }
       if (_frozenHeartSystemPrompt) {
-        // ISSUE 188：即使冻结缓存也检查 context 用量——95%+ 强制 amem
-        return { systemPrompt: _frozenHeartSystemPrompt + _urgentContextNote() };
+        // ISSUE 188 + ISSUE 288：95%+ 强制 amem 改走尾部 message（append 不破 KV 缓存），绝不改 systemPrompt 前缀
+        const urgent = _urgentContextNote();
+        return urgent
+          ? { systemPrompt: _frozenHeartSystemPrompt, message: { customType: "memory-reminder", content: urgent, display: false } }
+          : { systemPrompt: _frozenHeartSystemPrompt };
       }
       let extra = "";
       try {
@@ -151,8 +161,11 @@ export default function (pi: ExtensionAPI) {
       // 重启前后逐字一致 → 前缀命中缓存（配合 ISSUE 117 冻结 + memory 冻结快照复用）。
       const stableTitle = process.title.replace(/,([0-9a-f]{8,})\)\s*$/, ")");
       _frozenHeartSystemPrompt = event.systemPrompt + "\n\n" + HEARTBEAT_PROMPT + toolChr + "\n\n" + i18n("[系统] 你是 ", "[System] You are ") + stableTitle + extra + langNote;
-      // ISSUE 188：context 95%+ 强制 amem——绕过冻结缓存，每轮检查用量
-      return { systemPrompt: _frozenHeartSystemPrompt + _urgentContextNote() };
+      // ISSUE 188 + ISSUE 288：95%+ 强制 amem 改走尾部 message（append 不破 KV 缓存），绝不改 systemPrompt 前缀
+      const urgent = _urgentContextNote();
+      return urgent
+        ? { systemPrompt: _frozenHeartSystemPrompt, message: { customType: "memory-reminder", content: urgent, display: false } }
+        : { systemPrompt: _frozenHeartSystemPrompt };
     }
     if (role === "metaconsciousness") {
       try {

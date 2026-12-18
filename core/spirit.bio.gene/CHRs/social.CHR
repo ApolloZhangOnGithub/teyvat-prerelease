@@ -15,6 +15,7 @@
         queue     — 日常协作：对方工作中轮后送达；对方 wait（等待中）会被打断唤醒
         （deferred 已废弃：不主动提醒 + 不能已读≈丢信，见 ISSUE 103，不要用）
       ⚠️ 实时消息：**对方不在线（offline）不支持发送**——单发会报错拒绝，群发/广播自动跳过离线成员（离线投递以后再设计）
+      call: true — 显式呼叫（2026-12-18）：对方离线时先激活它（genshin bg 后台 headless）再投递；不传 call 仍报错
       at: [sids]（群聊里 @ 某人 = 定向强调，对方按 interrupt 处理）
       回执告诉你实际生效的 mode_used（对方 focus 可能降级你的模式）
   social({action:"list"})              — 所有 agent 及其 focus 状态（发前先看）

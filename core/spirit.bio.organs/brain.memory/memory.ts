@@ -209,6 +209,10 @@ export default function registerMemory(pi: ExtensionAPI) {
     return 0;
   }
 
+  let _pendingCompactT0: number | null = null;
+  let _pendingSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  const _notifiedOverdueReminders = new Set<string>();
+
   function _refreshGaugeAfterContextChange(_newCtx: string): void {
     // 2026-09-16（用户暴怒：amem 不生效——archive 只改磁盘不改内存）：amem 改了 context.md 必须下一轮就生效，不重启。
     // 2026-09-24（用户：amem 后卡住 30 秒）：buildSnapshot 串行同步慢 → 异步预构建，不阻塞 amem 返回。
@@ -218,11 +222,17 @@ export default function registerMemory(pi: ExtensionAPI) {
     //   现改为：置位 _pendingWindowCompact，交给 pi 的 context 事件（唯一正式改写入口，每次 LLM 调用前）重建**请求视图**：
     //   记忆 = context.md（本 turn 之前，用重建快照注入）＋ 活对话 = 本 turn（最后一条 user 消息起）。
     //   session 存储一字不改（TUI 照常显示全史），只是发给模型的那份视图与 context.md 对齐。
+    // ISSUE 288（2026-12-18）：记住 _pendingCompactT0 与 timer 句柄——若微任务里的下一轮 LLM 调用抢在 setTimeout(..., 0)
+    //   之前进入 pi.on("context")，就地取消 timer 并同步补建快照，杜绝下一轮白跑旧 790K 窗口与诱发二次 amem。
     if (getSessionRole() !== "main" || !_snapshotInjected) return;
     const _t0 = _lastUserRowTsInContext();
     if (_t0 <= 0) return; // context.md 里没有 user 行 → 切不出"本 turn"，本轮不重建（下轮再说）
     _pendingWindowCompact = true;
-    setTimeout(() => {
+    _pendingCompactT0 = _t0;
+    if (_pendingSnapshotTimer) clearTimeout(_pendingSnapshotTimer);
+    _pendingSnapshotTimer = setTimeout(() => {
+      _pendingSnapshotTimer = null;
+      if (_pendingCompactT0 !== _t0) return;
       try { _snapshotOverride = buildSnapshot({ excludeRowsSince: _t0 }); } catch (e) { console.error("[spirit.bio.organs/brain.memory/memory.ts] " + ((e as any)?.message || e)); }
     }, 0);
   }
@@ -247,6 +257,14 @@ export default function registerMemory(pi: ExtensionAPI) {
     const msgs: any[] = (event as any).messages || [];
     const snapIdx = msgs.findIndex((m) => m && m.role === "custom" && m.customType === "memory-snapshot");
     let next: any[] | null = null;
+
+    // ISSUE 288：若 amem 刚置位 _pendingWindowCompact 但 setTimeout(..., 0) 尚未触发，
+    // 在本次 LLM 调用前同步补建快照，保证下一轮立刻生效、不白打旧窗口。
+    if (_pendingWindowCompact && _pendingCompactT0 !== null && _pendingSnapshotTimer && snapIdx >= 0) {
+      clearTimeout(_pendingSnapshotTimer);
+      _pendingSnapshotTimer = null;
+      try { _snapshotOverride = buildSnapshot({ excludeRowsSince: _pendingCompactT0 }); } catch (e) { console.error("[spirit.bio.organs/brain.memory/memory.ts] " + ((e as any)?.message || e)); }
+    }
 
     // (a) 快照替换：amem 改了 context.md → 用重建的快照换掉活窗口里那条 memory-snapshot
     if (_snapshotOverride && snapIdx >= 0 && msgs[snapIdx].content !== _snapshotOverride) {
@@ -309,6 +327,11 @@ export default function registerMemory(pi: ExtensionAPI) {
     _sessionStartTs = Date.now();
     _snapshotInjected = false;
     _snapshotOverride = null;
+    _pendingWindowCompact = false;
+    _pendingCompactT0 = null;
+    _compactBoundary = null;
+    if (_pendingSnapshotTimer) { clearTimeout(_pendingSnapshotTimer); _pendingSnapshotTimer = null; }
+    _notifiedOverdueReminders.clear();
 
     // ISSUE 109：重启 = 快照重注入上文，上下文空间整体替换——旧 prevPrompt 与新 prompt
     // 无增量关系（跨 session 恢复会把重注入的上文误算为 novel，ISSUE 107 设计错误）。
@@ -933,14 +956,20 @@ export default function registerMemory(pi: ExtensionAPI) {
       if (lines.length > 300) { try { fs.writeFileSync(eventPath, lines.slice(-200).join("\n") + "\n", "utf-8"); } catch (e) { console.error("[spirit.bio.organs/brain.memory/memory.ts] events trim: " + ((e as any)?.message || e)); } }
     }
 
-    // 5) 到期提醒 → 追加一条消息（时间敏感，append 不破缓存）
+    // 5) 到期提醒 → 追加一条消息（时间敏感，append 不破缓存；ISSUE 288 按 id/title+dueAt 会话内去重，防 _flushBatch 跑 before_agent_start 时对未完成提醒死循环）
     try {
       const remindersRaw = readFile(path.join(personDir, "reminders.json"));
       if (remindersRaw) {
         const reminders = JSON.parse(remindersRaw) as any[];
         const now = Date.now();
-        const overdue = reminders.filter((r: any) => !r.completed && r.dueAt && r.dueAt <= now).slice(0, 3);
-        if (overdue.length) sendCustomMessage(pi, "memory-reminder", i18n(`到期: ${overdue.map((r: any) => r.title).join("; ")}`, `Due: ${overdue.map((r: any) => r.title).join("; ")}`));
+        const overdue = reminders
+          .filter((r: any) => !r.completed && r.dueAt && r.dueAt <= now)
+          .filter((r: any) => !_notifiedOverdueReminders.has(`${r.id ?? r.title}:${r.dueAt}`))
+          .slice(0, 3);
+        if (overdue.length) {
+          for (const r of overdue) _notifiedOverdueReminders.add(`${r.id ?? r.title}:${r.dueAt}`);
+          sendCustomMessage(pi, "memory-reminder", i18n(`到期: ${overdue.map((r: any) => r.title).join("; ")}`, `Due: ${overdue.map((r: any) => r.title).join("; ")}`));
+        }
       }
     } catch (e) { console.error("[spirit.bio.organs/brain.memory/memory.ts] " + ((e as any)?.message || e)); }
 

@@ -271,12 +271,16 @@ export default function registerExecute(pi: ExtensionAPI) {
 let _lastBgHash = ""; // @ 缓存:避免相同输出重复占用 context
 
 
-  pi.on("before_agent_start", async () => {
+  // ISSUE 288（2026-12-18）：在 session_start 即剔除 bash（在首轮 LLM 调用前固定 tools schema，避免用户首消息才删 bash 破坏前缀缓存）；
+  // before_agent_start 保留幂等兜底。
+  const stripBashTool = () => {
     try {
       const active = pi.getActiveTools();
       if (active.includes("bash")) pi.setActiveTools(active.filter((n: string) => n !== "bash"));
-    } catch (e) { console.error("[spirit.bio.organs/hands.executes/executes.ts] " + ((e as any)?.message || e)); };
-  });
+    } catch (e) { console.error("[spirit.bio.organs/hands.executes/executes.ts] " + ((e as any)?.message || e)); }
+  };
+  pi.on("session_start", async () => { stripBashTool(); });
+  pi.on("before_agent_start", async () => { stripBashTool(); });
 
   registerPaimonTool({
     name: "execute",

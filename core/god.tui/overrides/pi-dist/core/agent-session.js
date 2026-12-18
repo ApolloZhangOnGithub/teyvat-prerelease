@@ -116,6 +116,8 @@ export class AgentSession {
     _pendingNextTurnMessages = [];
     _pendingBatchMessages = [];
     _batchTimer = null;
+    _isPreparingBatch = false;
+    _isDisposed = false;
     // Compaction state
     _compactionAbortController = undefined;
     _autoCompactionAbortController = undefined;
@@ -615,6 +617,8 @@ export class AgentSession {
             clearTimeout(this._batchTimer);
             this._batchTimer = null;
             this._pendingBatchMessages = [];
+            this._isPreparingBatch = false;
+            this._isDisposed = true;
         }
         catch {
             // Dispose must succeed even if an abort hook throws.
@@ -796,7 +800,17 @@ export class AgentSession {
     // =========================================================================
     // Prompting
     // =========================================================================
-    async _runAgentPrompt(messages) {
+    _applyRunSystemPrompt(systemPrompt) {
+        if (systemPrompt !== undefined) {
+            this._systemPromptOverride = systemPrompt;
+            this.agent.state.systemPrompt = systemPrompt;
+        }
+        else {
+            this._systemPromptOverride = undefined;
+            this.agent.state.systemPrompt = this._baseSystemPrompt;
+        }
+    }
+    async _runAgentPrompt(messages, runOptions) {
         // teyvat 2026-09-25（崩溃修复："Agent is already processing a prompt" unhandledRejection 直接带崩进程）：
         // prompt() 在 isStreaming 检查之后还要 await 输入钩子 / 压缩检查 / before_agent_start，_isAgentRunActive 到这里才置 true。
         // 这个窗口里 _flushBatch（心跳 / triggerTurn）或另一路 prompt 也能进来 → 两路同时 agent.prompt，后到的抛错；
@@ -810,6 +824,9 @@ export class AgentSession {
         try {
             await prevRun;
             await this.agent.waitForIdle(); // 兜住绕过本函数起的 run（如 agent.continue 路径）
+            if (runOptions && "systemPrompt" in runOptions) {
+                this._applyRunSystemPrompt(runOptions.systemPrompt);
+            }
             await this.agent.prompt(messages);
             while (await this._handlePostAgentRun()) {
                 await this.agent.continue();
@@ -817,7 +834,11 @@ export class AgentSession {
         }
         finally {
             releaseRun();
-            this._systemPromptOverride = undefined;
+            // ISSUE 288（2026-12-18）：不再在 finally 单方面清空 this._systemPromptOverride。
+            // 此前只清 _systemPromptOverride 却保留 this.agent.state.systemPrompt，而 _flushBatch 又跳过 before_agent_start，
+            // 导致所有自治回合 Turn 1 用 Teyvat prompt、Turn 2+（prepareNextTurnWithContext）回退裸 _baseSystemPrompt，
+            // 造成每轮 ±5.5K 前缀反复横跳（53% cache miss）且 Turn 2+ 丢失全部人设/规则。
+            // 现在 prompt() 与 _flushBatch() 都在入场时走 emitBeforeAgentStart 并通过 _applyRunSystemPrompt() 成对更新两者。
             this._flushPendingBashMessages();
             if (--this._genshinPendingRuns === 0) {
                 await this._emitAgentSettled();
@@ -862,6 +883,7 @@ export class AgentSession {
         const expandPromptTemplates = options?.expandPromptTemplates ?? true;
         const preflightResult = options?.preflightResult;
         let messages;
+        let runSystemPrompt;
         try {
             // Handle extension commands first (execute immediately, even during streaming)
             // Extension commands manage their own LLM interaction via pi.sendMessage()
@@ -962,15 +984,8 @@ export class AgentSession {
                 }
             }
             // Apply extension-modified system prompt, or reset to base
-            if (result?.systemPrompt !== undefined) {
-                this._systemPromptOverride = result.systemPrompt;
-                this.agent.state.systemPrompt = result.systemPrompt;
-            }
-            else {
-                // Ensure we're using the base prompt (in case previous turn had modifications)
-                this._systemPromptOverride = undefined;
-                this.agent.state.systemPrompt = this._baseSystemPrompt;
-            }
+            this._applyRunSystemPrompt(result?.systemPrompt);
+            runSystemPrompt = result?.systemPrompt;
         }
         catch (error) {
             preflightResult?.(false);
@@ -980,7 +995,7 @@ export class AgentSession {
             return;
         }
         preflightResult?.(true);
-        await this._runAgentPrompt(messages);
+        await this._runAgentPrompt(messages, { systemPrompt: runSystemPrompt });
     }
     /**
      * Try to execute an extension command. Returns true if command was found and executed.
@@ -1182,15 +1197,48 @@ export class AgentSession {
     async _flushBatch() {
         const messages = this._pendingBatchMessages.splice(0);
         if (messages.length === 0) return;
-        if (this._isAgentRunActive) {
-            // agent 还在运行：放回队列延迟重试，绝不丢消息。
+        if (this._isDisposed) return;
+        if (this._isAgentRunActive || this._isPreparingBatch) {
+            // agent 还在运行或正在准备上一批：放回队列延迟重试，绝不丢消息。
             // （后台命令完成等 triggerTurn 消息若恰在 turn 收尾窗口到达，直接丢弃会让结果永远消失）
             this._pendingBatchMessages.push(...messages);
             clearTimeout(this._batchTimer);
             this._batchTimer = setTimeout(() => this._flushBatch(), 200);
             return;
         }
-        await this._runAgentPrompt(messages.length === 1 ? messages[0] : messages);
+        // ISSUE 288（2026-12-18）：自治/系统消息（memory-snapshot / social-message / continuous-cmd-done / continuous-next）
+        // 入场前同样跑 emitBeforeAgentStart()，确保从冷启动首轮到每次自治回合的 Turn 1/Turn 2+，
+        // systemPrompt 始终与 prompt() 路径逐字一致（消除启动双倍全量 miss 与 ±5.5K 前缀反复横跳）。
+        let batchMessages = messages;
+        let runOptions;
+        this._isPreparingBatch = true;
+        try {
+            const result = await this._extensionRunner.emitBeforeAgentStart("", undefined, this._baseSystemPrompt, this._baseSystemPromptOptions);
+            if (this._isDisposed) return;
+            if (result?.messages && result.messages.length > 0) {
+                batchMessages = [...messages];
+                for (const msg of result.messages) {
+                    batchMessages.push({
+                        role: "custom",
+                        customType: msg.customType,
+                        content: msg.content ?? [],
+                        display: msg.display,
+                        details: msg.details,
+                        timestamp: Date.now(),
+                    });
+                }
+            }
+            this._applyRunSystemPrompt(result?.systemPrompt);
+            runOptions = { systemPrompt: result?.systemPrompt };
+        }
+        catch (err) {
+            console.error("[god.tui/overrides/pi-dist/core/agent-session.js] _flushBatch emitBeforeAgentStart failed: " + (err?.message || err));
+            if (this._isDisposed) return;
+        }
+        finally {
+            this._isPreparingBatch = false;
+        }
+        await this._runAgentPrompt(batchMessages.length === 1 ? batchMessages[0] : batchMessages, runOptions);
     }
     /**
      * Send a user message to the agent. Always triggers a turn.
@@ -2161,6 +2209,7 @@ export class AgentSession {
     }
     async reload(options) {
         const previousFlagValues = this._extensionRunner.getFlagValues();
+        this._systemPromptOverride = undefined;
         await emitSessionShutdownEvent(this._extensionRunner, { type: "session_shutdown", reason: "reload" });
         await this.settingsManager.reload();
         this.syncQueueModesFromSettings();

@@ -64,6 +64,7 @@ interface SocialMsg {
   mode: SocialMode;    // 发送方请求
   mode_used: SocialMode; // 实际生效
   at?: string[];       // @ 强调（群聊）
+  call?: boolean;      // 显式呼叫（2026-12-18）：call:true = 对方离线时先激活（genshin bg）再投递
   text: string;
   ts: number;
   injected: boolean;   // 是否已注入接收方上下文
@@ -344,6 +345,30 @@ export function isAgentActive(sid: string): boolean {
     const hst = require("fs").statSync(hb);
     if (Date.now() - hst.mtimeMs <= 90_000) return true;
   } catch { /* 无心跳文件 = 非 bridge agent——静默 */ }
+  return false;
+}
+
+/** 2026-12-18（用户：显式 call）—— 把离线 agent 拉起来（genshin bg <sid> 后台 headless [B]），等它上线。
+ *  仅本机、非归档 agent；返回 true = 上线成功（isAgentActive 为真），false = 没拉起来。 */
+async function callActivateAgent(sid: string): Promise<boolean> {
+  if (isAgentActive(sid)) return true;
+  try {
+    const pl = JSON.parse(readFileSync(join(homedir(), ".teyvat", "MemoryData", "plist.json"), "utf8"));
+    const arr: any[] = Array.isArray(pl) ? pl : (pl.agents || []);
+    const a = arr.find((x: any) => x && x.id === sid);
+    if (!a || a.archived) { console.error("[social.call] agent not found or archived: " + sid); return false; }
+    const gj = join(homedir(), ".local", "bin", "genshin");
+    if (!existsSync(gj)) { console.error("[social.call] genshin launcher not found: " + gj); return false; }
+    const { spawn } = require("node:child_process");
+    const p = spawn("/bin/bash", [gj, "bg", sid], { detached: true, stdio: "ignore" });
+    p.on("error", (e: any) => console.error("[social.call] spawn error: " + ((e && e.message) || e)));
+    p.unref();
+  } catch (e) { console.error("[social.call] activate failed: " + ((e as any)?.message || e)); return false; }
+  const t0 = Date.now();
+  while (Date.now() - t0 < 20000) {
+    await new Promise((r) => setTimeout(r, 300));
+    if (isAgentActive(sid)) return true;
+  }
   return false;
 }
 
@@ -1021,7 +1046,7 @@ async function _pullRemoteMessagesImpl(): Promise<number> {
   } catch (e) { console.error("[spirit.bio.organs/social.communicate/communicate.ts] " + ((e as any)?.message || e)); return 0; } // 拉取失败静默（下次心跳再拉）
 }
 
-async function sendOne(to: string, text: string, mode: SocialMode, atList: string[], chan: { kind: "group" | "public"; id: string; name: string } | null, fromSid: string, fromName: string): Promise<{ to: string; mode_used: SocialMode; status: string }> {
+async function sendOne(to: string, text: string, mode: SocialMode, atList: string[], chan: { kind: "group" | "public"; id: string; name: string } | null, fromSid: string, fromName: string, call?: boolean): Promise<{ to: string; mode_used: SocialMode; status: string }> {
   const receiverSid = to;
   // 跨设备：本机 registry 无此 sid → 远端投递（server messaging；对方设备 agent 拉取）。群/广播暂限本机。
   const reg = readJson<Record<string, RegistryEntry>>(REGISTRY_FILE, {});
@@ -1029,8 +1054,14 @@ async function sendOne(to: string, text: string, mode: SocialMode, atList: strin
     return remoteSendOne(receiverSid, text, mode, fromSid, fromName, chan);
   }
   // 2026-08-14 用户定稿：social 是实时消息，对方不在线（offline）目前不支持发送（离线队列以后再设计）。
+  // 2026-12-18（用户：显式 call）：发消息带 call:true → 先激活（genshin bg）再投递；默认 false → 仍报错。
   if (!isAgentActive(receiverSid)) {
-    throw new Error(`social.send: ${receiverSid} 不在线（offline）——实时消息不支持发给离线 agent（离线投递以后再设计）`);
+    if (call) {
+      const ok = await callActivateAgent(receiverSid);
+      if (!ok) throw new Error(`social.send: ${receiverSid} 离线，call 激活失败（genshin bg 未拉起）`);
+    } else {
+      throw new Error(`social.send: ${receiverSid} 不在线（offline）——实时消息不支持发给离线 agent（离线投递以后再设计；要拉起它请传 call:true）`);
+    }
   }
   const focus = getFocus(receiverSid);
   const isAt = atList.includes(receiverSid);
@@ -1045,6 +1076,7 @@ async function sendOne(to: string, text: string, mode: SocialMode, atList: strin
     mode,
     mode_used: modeUsed,
     ...(atList.length ? { at: atList } : {}),
+    ...(call ? { call: true } : {}),
     text,
     ts: Date.now(),
     injected: false,
@@ -1065,11 +1097,12 @@ async function sendOne(to: string, text: string, mode: SocialMode, atList: strin
   return { to: receiverSid, mode_used: modeUsed, status: modeUsed === "interrupt" ? "alert" : "queued" };
 }
 
-async function sendMessage(opts: { to: string; text: string; mode?: SocialMode; at?: string[] }): Promise<any> {
+async function sendMessage(opts: { to: string; text: string; mode?: SocialMode; at?: string[]; call?: boolean }): Promise<any> {
   const text = String(opts.text ?? "").trim();
   if (!text) throw new Error("social.send: message cannot be empty");
   if (text.length > MAX_MSG_CHARS) throw new Error(`social.send: message too long (${text.length} > ${MAX_MSG_CHARS})`);
   const mode: SocialMode = opts.mode ?? "interrupt"; // 默认 interrupt（用户 2026-08-17 定稿；@DEP deferred 废弃 ISSUE 103）
+  const call = opts.call === true; // 2026-12-18（用户）：显式呼叫——离线目标先激活（genshin bg）再投递
   const atList = (opts.at ?? []).map(a => resolveSid(a) ?? a).filter((a): a is string => !!a);
   const fromSid = getMySid();
   const fromName = getMyName();
@@ -1086,12 +1119,17 @@ async function sendMessage(opts: { to: string; text: string; mode?: SocialMode; 
     if (!g.members.includes(fromSid) && !g.members.includes(fromName)) throw new Error(`social.send: not a member of group ${g.name}`);
     const members = g.members.map(m => resolveSid(m) ?? m).filter(m => /^[a-f0-9]{8}$/.test(m));
     // 2026-08-14 用户定稿：实时消息，离线成员不发送（跳过并在回执注明，离线投递以后再设计）
-    const offlineMembers: string[] = [];
-    for (const m of members) { if (!isAgentActive(m)) offlineMembers.push(m); }
+    // 2026-12-18（用户：显式 call）：call:true → 先激活离线成员（genshin bg）再重算在线集
+    const offline0: string[] = [];
+    for (const m of members) { if (!isAgentActive(m)) offline0.push(m); }
+    if (call && offline0.length) {
+      for (const m of offline0) { try { await callActivateAgent(m); } catch (e) { console.error("[social.call] group activate failed " + m + ": " + ((e as any)?.message || e)); } }
+    }
+    const offlineMembers: string[] = offline0.filter(m => !isAgentActive(m));
     const onlineMembers = members.filter(m => !offlineMembers.includes(m));
     for (const m of onlineMembers) {
       if (m === fromSid) continue;
-      receipts.push(await sendOne(m, text, mode, atList, { kind: "group", id: gid, name: g.name }, fromSid, fromName));
+      receipts.push(await sendOne(m, text, mode, atList, { kind: "group", id: gid, name: g.name }, fromSid, fromName, call));
     }
     if (offlineMembers.length) {
       receipts.push({ to: `(offline: ${offlineMembers.join(",")})`, mode_used: mode, status: "skipped-offline" });
@@ -1126,8 +1164,13 @@ async function sendMessage(opts: { to: string; text: string; mode?: SocialMode; 
       return s;
     });
     const members = room.members.map((m: string) => resolveSid(m) ?? m).filter((m: string) => /^[a-f0-9]{8}$/.test(m));
-    const offlineMembers: string[] = [];
-    for (const m of members) { if (!isAgentActive(m)) offlineMembers.push(m); }
+    // 2026-12-18（用户：显式 call）：call:true → 先激活离线成员再重算在线集
+    const offline0: string[] = [];
+    for (const m of members) { if (!isAgentActive(m)) offline0.push(m); }
+    if (call && offline0.length) {
+      for (const m of offline0) { try { await callActivateAgent(m); } catch (e) { console.error("[social.call] public activate failed " + m + ": " + ((e as any)?.message || e)); } }
+    }
+    const offlineMembers: string[] = offline0.filter(m => !isAgentActive(m));
     const onlineMembers = members.filter(m => !offlineMembers.includes(m));
     for (const m of onlineMembers) {
       if (m === fromSid) continue;
@@ -1136,7 +1179,7 @@ async function sendMessage(opts: { to: string; text: string; mode?: SocialMode; 
       try {
         // 2026-09-24 用户定稿：**发送方不得决定、也不得知道**接收方是否静音（隐私——被屏蔽了不应该让发送方知道）；
         // 静音一律由**接收方**在注入那一刻用自己的设置裁决（见 getPendingInbox / handleTrigger / isChanMutedByMe）。
-        receipts.push(await sendOne(m, text, atList.includes(m) ? "interrupt" : mode, atList, { kind: "public", id: rid, name: room.name }, fromSid, fromName));
+        receipts.push(await sendOne(m, text, atList.includes(m) ? "interrupt" : mode, atList, { kind: "public", id: rid, name: room.name }, fromSid, fromName, call));
       } catch (e) {
         console.error("[spirit.bio.organs/social.communicate/communicate.ts] public delivery failed for " + m + ": " + ((e as any)?.message || e));
         receipts.push({ to: m, mode_used: mode, status: "failed: " + ((e as any)?.message || e) });
@@ -1166,7 +1209,7 @@ async function sendMessage(opts: { to: string; text: string; mode?: SocialMode; 
   }
   if (!toSid) throw new Error(`social.send: unknown target "${target}" (use sid, agent name, group:<gid>, or all)`);
   if (toSid === fromSid) throw new Error("social.send: cannot message self");
-  const r = await sendOne(toSid, text, mode, atList, null, fromSid, fromName);
+  const r = await sendOne(toSid, text, mode, atList, null, fromSid, fromName, call);
   return { receipts: [r] };
 }
 
@@ -1314,6 +1357,7 @@ function registerSocialTools(pi: ExtensionAPI): void {
       "      mode: interrupt (alert now, default) | queue (after current turn)\n" +
       "      (deferred 已废弃: 不提醒+不能已读≈丢信, ISSUE 103)\n" +
       "      at: [sids] highlight group members (they get interrupt unless muted)\n" +
+      "      call: true — explicit call: if target is offline, activate it (genshin bg) then deliver; default false = offline → error\n" +
       "      receipt shows mode_used — receiver focus may downgrade your mode\n" +
       "  action:\"list\"                      — all agents + focus (public; check before sending)\n" +
       "  action:\"check-message\" [target] [new|latest N|latest A-B]  — 取消息 / 查历史（id 或 name 都支持；不支持 full）\n" +
@@ -1345,6 +1389,7 @@ function registerSocialTools(pi: ExtensionAPI): void {
         Type.Literal("off"), Type.Literal("deep"), Type.Literal("rest"),
       ], { messageDescription: i18n("send: interrupt|queue (deferred 废弃, ISSUE 103); focus: off|deep|rest", "send: interrupt|queue (deferred deprecated, ISSUE 103); focus: off|deep|rest") })),
       at: Type.Optional(Type.Array(Type.String(), { messageDescription: "Highlighted members (send, by sid or name)" })),
+      call: Type.Optional(Type.Boolean({ messageDescription: i18n("send: 显式呼叫——对方离线时先激活它（genshin bg）再投递（默认 false：离线仍报错）", "send: explicit call — if the target is offline, activate it (genshin bg) then deliver (default false: offline → error)") })),
       limit: Type.Optional(Type.Number({ messageDescription: "Max messages (public history latest N, default 20)" })),
       gop: Type.Optional(Type.String({ messageDescription: "Group op: create | list | send | mute | add | remove" })),
       gname: Type.Optional(Type.String({ messageDescription: "群/房间名称（group create；public create / rename）" })),
@@ -1495,7 +1540,7 @@ function registerSocialTools(pi: ExtensionAPI): void {
           }
           if (!p.text) throw new Error("social send: text required");
           if (p.mode && !["interrupt", "queue"].includes(p.mode)) throw new Error(`social send: mode must be interrupt|queue (deferred 废弃, ISSUE 103), got "${p.mode}"`);
-          const out = await sendMessage({ to: target, text: p.text, mode: p.mode ?? "interrupt", at: p.at ?? [] });
+          const out = await sendMessage({ to: target, text: p.text, mode: p.mode ?? "interrupt", at: p.at ?? [], call: p.call === true });
           const receipts = out.receipts as any[];
           const lines = receipts.map(r => `${displayName(r.to)}: ${r.status} (mode: ${r.mode_used})`);
           const toSid = receipts[0]?.to ?? "";
@@ -1744,7 +1789,7 @@ function registerSocialTools(pi: ExtensionAPI): void {
               const g = loadGroup(gid);
               if (!g) throw new Error(`social group send: group ${gid} not found`);
               const at = (p.at ?? []).map((a: string) => resolveSid(String(a).trim()) ?? String(a).trim()).filter(Boolean);
-              const out = await sendMessage({ to: `group:${gid}`, text, mode: "interrupt", at }); // @DEP deferred→interrupt（ISSUE 103，群发默认 interrupt 保证送达）
+              const out = await sendMessage({ to: `group:${gid}`, text, mode: "interrupt", at, call: p.call === true }); // @DEP deferred→interrupt（ISSUE 103，群发默认 interrupt 保证送达）
               const receipts = out.receipts as any[];
               const lines = receipts.map(r => `${displayName(r.to)}: ${r.status} (mode: ${r.mode_used})`);
               return { content: [{ type: "text", text: `Group "${g.name}" (${receipts.length} receivers):\n${lines.map(l => "  " + l).join("\n")}` }], details: { social: true, action: "group", gop: "send", count: receipts.length, lines } };
@@ -1902,7 +1947,7 @@ function registerSocialTools(pi: ExtensionAPI): void {
               if (!rid) throw new Error("social public send: gid(房间编号或名称) required");
               if (!text) throw new Error("social public send: text required");
               const at = (p.at ?? []).map((a: string) => resolveSid(String(a).trim()) ?? String(a).trim()).filter(Boolean);
-              const out = await sendMessage({ to: `public:${rid}`, text, mode: "interrupt", at });
+              const out = await sendMessage({ to: `public:${rid}`, text, mode: "interrupt", at, call: p.call === true });
               const receipts = out.receipts as any[];
               const rname2 = loadPublic(rid)?.name ?? rid;
               // 2026-09-24 用户定稿：房间消息的结算**面向房间**——不列个人、不暴露任何接收方的私人状态。

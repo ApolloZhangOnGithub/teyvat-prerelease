@@ -1,8 +1,4 @@
 import * as fs from "node:fs";
-
-// 2026-09-15（用户）：WSL 检测——Windows Terminal 对 SGR 1 不做 bold-brighten（iTerm 提亮纯白）
-// 内联判断（不 import #tui_env——theme.js 被 fileacts-guard 探针在无 package.json 的临时目录加载，别名/相对路径都会解析失败）
-const _isWSLTheme = process.platform === "linux" && !!(process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP);
 import * as path from "node:path";
 import { getCapabilities, } from "@earendil-works/pi-tui";
 import chalk from "chalk";
@@ -259,7 +255,17 @@ export class Theme {
         const ansi = this.fgColors.get(color);
         if (!ansi)
             throw new Error(`Unknown theme color: ${color}`);
-        return `${ansi}${text}\x1b[39m`; // Reset only foreground color
+        // ISSUE 289（2026-12-18）：若外层 fg() 包裹了 theme.bold() 产出的默认 text 兜底前景色，
+        // 将该兜底色替换为外层显式颜色，确保 theme.fg("socialMessage", theme.bold(label)) 等保持彩色粗体而不被洗白。
+        const textAnsi = this.fgColors.get("text");
+        let body = text;
+        if (textAnsi && textAnsi !== "\x1b[39m" && typeof body === "string" && body.includes(`\x1b[1m${textAnsi}`)) {
+            body = body
+                .split(`\x1b[1m${textAnsi}`).join(`\x1b[1m${ansi}`)
+                .split(`\x1b[39m${textAnsi}`).join(`\x1b[39m${ansi}`)
+                .split(`\x1b[39m\x1b[22m`).join(`\x1b[22m${ansi}`);
+        }
+        return `${ansi}${body}\x1b[39m`; // Reset only foreground color
     }
     bg(color, text) {
         const ansi = this.bgColors.get(color);
@@ -268,8 +274,16 @@ export class Theme {
         return `${ansi}${text}\x1b[49m`; // Reset only background color
     }
     bold(text) {
-        // 2026-09-15（用户）：WSL 下 SGR 1 不提亮——dark 主题显式加白与 macOS bold-brighten 观感一致；light 下白字不可见跳过
-        if (_isWSLTheme && currentThemeName !== "light") return chalk.bold(chalk.rgb(255, 255, 255)(text));
+        // ISSUE 289（2026-12-18）：纯 SGR 1（\x1b[1m）不带前景色，在黑底终端若 Profile Bold 颜色为黑
+        // （macOS Terminal / iTerm2 深色背景常见）或 WSL 不做 bold-brighten 时，所有 bare theme.bold()
+        // （Execute / Social / queue / Markdown **加粗**）会直接变成黑底黑字不可见。
+        // 统一按当前主题的 text 色（dark=#ffffff / light=#000000）显式着色，并在内部 \x1b[39m 后恢复 text 色。
+        if (text == null || text === "") return "";
+        const textAnsi = this.fgColors.get("text");
+        if (textAnsi && textAnsi !== "\x1b[39m") {
+            const inner = String(text).replace(/\x1b\[39m/g, `\x1b[39m${textAnsi}`);
+            return `\x1b[1m${textAnsi}${inner}\x1b[39m\x1b[22m`;
+        }
         return chalk.bold(text);
     }
     italic(text) {
