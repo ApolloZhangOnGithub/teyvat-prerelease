@@ -8,7 +8,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { loadReminders, isOverdue, needsNudge } from "../apps/reminder/reminder.ts";
 import { startGameServer } from "../system.server/game-server.ts";
 import path from "node:path";
-import { writeFileSync, readFileSync, readdirSync, existsSync, mkdirSync } from "node:fs";
+import { writeFileSync, readFileSync, readdirSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { homedir } from "node:os";
 
@@ -184,7 +184,7 @@ async function loadApp(name: string): Promise<MobileApp | undefined> {
   // devMode 从 settings.json 实时读取，不用 state（state 是启动快照）
   let dm = false;
   // 2026-09-12（系统检查，ISSUE 180 同族）：原硬编码 ~/.teyvat/agent/config/settings.json（陈旧安装模板）→ 改用 userFile("settings.json")（与 core.ts/heart-state.ts 同源）
-  try { const sf = JSON.parse(readFileSync(userFile("settings.json"), "utf8")); dm = !!sf.developerMode; } catch (e) { console.error("[universe.infotech/local.mobile/system.kernel/kernel.ts] " + ((e as any)?.message || e)); }
+  try { const sf = JSON.parse(readFileSync(userFile("settings.json"), "utf8")); dm = !!sf.developerMode; } catch (e) { if ((e as any)?.code !== "ENOENT") console.error("[universe.infotech/local.mobile/system.kernel/kernel.ts] " + ((e as any)?.message || e)); }
   if (!dm) return apps.get(name);
   // Session 级缓存：5s TTL，超时重新加载
   const hit = _loadCache.get(name);
@@ -200,7 +200,9 @@ async function loadApp(name: string): Promise<MobileApp | undefined> {
           try {
             const fullPath = path.join(appDir, file);
             try { const req = createRequire(import.meta.url); delete req.cache[req.resolve(fullPath)]; } catch (e) { console.error("[universe.infotech/local.mobile/system.kernel/kernel.ts] " + ((e as any)?.message || e)); }
-            const mod = await import(fullPath + `?t=${Date.now()}`);
+            // 用 mtimeMs 替代 Date.now()：仅在文件实际修改时热重载，避免 dev 模式下每 5s 永久泄漏一个 ESM 模块槽
+            const mtime = Math.trunc(statSync(fullPath).mtimeMs);
+            const mod = await import(fullPath + `?m=${mtime}`);
             if (mod.app && mod.app.name === name) {
               _loadCache.set(name, { app: mod.app, ts: Date.now() });
               registerApp(mod.app);

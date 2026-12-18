@@ -99,9 +99,12 @@ setup: _paths
 # （23:05 实证：全项目 TS2307 × 30，全团队部署被卡死 3 分钟）。每次 _integrity 前自愈链接。
 ensure-dev-links: _paths
 	@R="$$HOME/.local/lib/teyvat/runtime/node_modules"; \
+	PI_NESTED="$$R/@earendil-works/pi-coding-agent/node_modules/@earendil-works"; \
 	mkdir -p "$(CORE)/node_modules/@earendil-works" "$(CORE)/node_modules/@mariozechner"; \
 	for p in pi-agent-core pi-ai pi-coding-agent pi-tui; do \
-		ln -sfn "$$R/@earendil-works/$$p" "$(CORE)/node_modules/@earendil-works/$$p" && echo "  ✓ dev link: @earendil-works/$$p"; \
+		TARGET="$$R/@earendil-works/$$p"; \
+		[ "$$p" != "pi-coding-agent" ] && [ -d "$$PI_NESTED/$$p" ] && TARGET="$$PI_NESTED/$$p"; \
+		ln -sfn "$$TARGET" "$(CORE)/node_modules/@earendil-works/$$p" && echo "  ✓ dev link: @earendil-works/$$p"; \
 	done; \
 	ln -sfn "$$R/@mariozechner/pi-coding-agent" "$(CORE)/node_modules/@mariozechner/pi-coding-agent"
 # 2026-09-13（debug-01 补齐本目标自身的两个 bug——它本意就是修 prune 导致的卡死，但当时它自己也修不动）：
@@ -236,7 +239,7 @@ _dev-minutely: _integrity
 	else \
 	  echo "  artifact: skipped (默认跳过。重要版本用 ARTIFACT=1 make dev-minutely ... 打包)"; \
 	fi
-	echo "[$$(date +%H:%M:%S)] install done"
+	@echo "[$$(date +%H:%M:%S)] install done"
 
 dev-restore:
 	@if [ -z "$(v)" ]; then echo -e "  ${YLW}ERROR: v required. Usage: make dev-restore v=0.x.x-dev.20xxxxxx.xx${R}"; exit 1; fi; \

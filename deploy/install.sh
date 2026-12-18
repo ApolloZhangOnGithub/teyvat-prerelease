@@ -514,7 +514,23 @@ _swap_dir() {
   rm -rf "$_prev" 2>/dev/null || true
 }
 _swap_dir "$PI_DIST" "$STAGE_PI_DIST"
-[ -d "$STAGE_PI_TUI" ] && _swap_dir "$PI_TUI_DIST" "$STAGE_PI_TUI"
+PI_TUI_HOISTED_DIST=""
+if [ -d "$STAGE_PI_TUI" ]; then
+  _HOISTED_TUI_PKG="$RUNTIME/node_modules/@earendil-works/pi-tui"
+  _HOISTED_TUI_VER=$(node -e "try{console.log(require('$_HOISTED_TUI_PKG/package.json').version)}catch {}" 2>/dev/null)
+  if [ "$_HOISTED_TUI_VER" = "$PIN" ] && [ -d "$_HOISTED_TUI_PKG/dist" ] && [ "$_HOISTED_TUI_PKG/dist" != "$PI_TUI_DIST" ]; then
+    STAGE_PI_TUI_HOISTED="${_HOISTED_TUI_PKG}/dist.staging.$$"
+    rm -rf "$STAGE_PI_TUI_HOISTED" 2>/dev/null || true
+    mkdir -p "$STAGE_PI_TUI_HOISTED"
+    if rsync -a "$STAGE_PI_TUI/" "$STAGE_PI_TUI_HOISTED/"; then
+      PI_TUI_HOISTED_DIST="$_HOISTED_TUI_PKG/dist"
+    else
+      rm -rf "$STAGE_PI_TUI_HOISTED" 2>/dev/null || true
+    fi
+  fi
+  _swap_dir "$PI_TUI_DIST" "$STAGE_PI_TUI"
+  [ -n "$PI_TUI_HOISTED_DIST" ] && [ -d "$STAGE_PI_TUI_HOISTED" ] && _swap_dir "$PI_TUI_HOISTED_DIST" "$STAGE_PI_TUI_HOISTED"
+fi
 
 # pi-ai overrides（原子单文件替换）
 AI_APPLIED=0
@@ -1018,11 +1034,9 @@ console.log('patch-ok');
 ENDPATCH
   node "$_patch_read" "$TE"
 
-  # patch tui.js: Container.render 容错无 render 方法的 child
-  _tui_js="$PI_PKG/node_modules/@earendil-works/pi-tui/dist/tui.js"
-  if [ -f "$_tui_js" ]; then
-    _patch_tui="$_SCRATCH/patch-tui.cjs"
-    cat > "$_patch_tui" <<'ENDPATCH'
+  # patch tui.js: Container.render 容错无 render 方法的 child（同步打到 nested + hoisted 两份 pi-tui）
+  _patch_tui="$_SCRATCH/patch-tui.cjs"
+  cat > "$_patch_tui" <<'ENDPATCH'
 const fs = require('fs');
 let src = fs.readFileSync(process.argv[2], 'utf8');
 const oldLine = 'const childLines = child.render(width);';
@@ -1031,8 +1045,9 @@ src = src.split(oldLine).join(newLine);
 fs.writeFileSync(process.argv[2], src);
 console.log('patch-tui-ok');
 ENDPATCH
-    node "$_patch_tui" "$_tui_js"
-  fi
+  for _tui_dir in "$PI_TUI_DIST" "$PI_TUI_HOISTED_DIST"; do
+    [ -n "$_tui_dir" ] && [ -f "$_tui_dir/tui.js" ] && node "$_patch_tui" "$_tui_dir/tui.js"
+  done
 
   # patch read.js: getNonVisionImageNote 的 model.input.includes 缺 Array.isArray 防御（2026-09-07：models.dev 合成/第三方模型缺 input 字段 → Undefined reading 'includes'）。debug-01 只修了 pi-ai 5 处，漏了 pi-coding-agent read.js 这处。
   _read_js="$PI_DIST/core/tools/read.js"
@@ -1099,7 +1114,7 @@ fi
 
 # save manifest for next install's drift check（放在全部补丁之后，见上方注释）
 : > "$MANIFEST"
-for f in $(find "$PI_DIST" "$PI_TUI_DIST" -name '*.js' -not -name '*.map' 2>/dev/null); do
+for f in $(find "$PI_DIST" "$PI_TUI_DIST" ${PI_TUI_HOISTED_DIST:+"$PI_TUI_HOISTED_DIST"} -name '*.js' -not -name '*.map' 2>/dev/null); do
   h=$(md5 -q "$f" 2>/dev/null || md5sum "$f" 2>/dev/null | cut -d' ' -f1)
   printf '%s\t%s\n' "$h" "$f" >> "$MANIFEST"
 done
