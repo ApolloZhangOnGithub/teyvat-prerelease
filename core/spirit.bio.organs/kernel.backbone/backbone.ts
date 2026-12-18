@@ -515,6 +515,7 @@ export function sendCustomMessage(
   //   - headless（rpc/print 模式，mc/hc 及未来 main）→ 一律 false：消息只投递不渲染，
   //     调用方/声明都覆盖不了——"是否显示给用户"是 UI 环境的事，不是内核/调用方的事。
   // 投递（deliverAs/triggerTurn）与渲染（display）自此解耦：内核只管消息以什么方式送达 agent。
+  const _display = overrides?.isDisplayedInTUI ?? (def.render !== false);
   const _sendResult = pi.sendMessage(
     {
       customType: messageType,
@@ -522,7 +523,7 @@ export function sendCustomMessage(
       // 2026-12-18 PROPOSAL 044：headless daemon Worker 虽无本地 TUI，但必须把语义 display 意图落盘/广播，
       // 否则 attach TUI/Web 客户端重放或实时接收 custom message 时全被 display:false 静默隐藏。
       // headless 进程本身无 TUI 渲染循环，保留 display:true 零渲染开销。
-      display: overrides?.isDisplayedInTUI ?? (def.render !== false),
+      display: _display,
       details,
     },
     {
@@ -533,6 +534,10 @@ export function sendCustomMessage(
       triggerTurn: overrides?.isTriggerNewTurn ?? def.triggerNewTurn,
     }
   );
+  // PROPOSAL 044 Stage B：同步向附着中的 RPC 客户端发射 teyvat:custom_message 领域事件
+  try {
+    (globalThis as any).__teyvatRpcBridge?.emitCustomMessage?.({ customType: messageType, content, details, display: _display });
+  } catch (e) { console.error("[spirit.bio.organs/kernel.backbone/backbone.ts] rpc emitCustomMessage: " + ((e as any)?.message || e)); }
   // pi.sendMessage 可能返回 Promise 也可能返回 void（取决于框架版本）
   (_sendResult as any)?.catch?.((e: unknown) => {
     // 消息投递失败绝不能静默丢：30+ 调用点大多没 await（async reject = unhandledRejection），

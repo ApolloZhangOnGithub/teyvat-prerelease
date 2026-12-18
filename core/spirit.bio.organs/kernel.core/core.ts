@@ -29,6 +29,7 @@ import { DIRS, IS_DEV } from "#paths";
 import { personId } from "../kernel.heart/heart-state.ts"; // 从 process.title 解析 agent id（__genshinPersonId 全局变量由 metaconsciousness 才赋值，core.ts 过滤链可能先执行）
 import * as rt from "#kernel_ribosome";
 import { registerMessageRenderers } from "#tui_renderers";
+import { installRpcBridge } from "./rpc-bridge.ts";
 
 // ── func 静态登记表（新增 func：在 spirit.bio.organs 建文件夹 + promotor.dna 声明 + 这里加一行）──
 // 入口 = 该 func 真正带 default(pi) 的文件，不再要空壳 index.ts。
@@ -148,6 +149,8 @@ export default function kernelMain(pi: ExtensionAPI) {
     } catch (e) { console.error("[kernel.core] attach init: " + ((e as any)?.message || e)); }
     return;
   }
+  // PROPOSAL 044 Stage B：Worker 侧安装 TEYVAT 领域协议桥（零 TUI 依赖，服务 daemon/attach/Web 客户端）
+  try { installRpcBridge(pi); } catch (e) { console.error("[kernel.core] installRpcBridge: " + ((e as any)?.message || e)); }
   // 自动备份调度（从 bioclock 迁入 backup.ts，此处启动）
   import("../../god.frontend.cli/backup.ts").then(m => m.startAutoBackup()).catch(e => console.error("[kernel.core] startAutoBackup: " + ((e as any)?.message || e)));
   // 2026-08-20：全局消息桥——命令层（god.tui/commands/）拿不到 pi，

@@ -45,23 +45,65 @@ export async function runRpcMode(runtimeHost) {
     const connections = new Set();
     const responseOwner = new Map(); // command.id → 发起该命令的连接（响应定向，事件广播）
     let rpcServer = null;
+    // 2026-12-18 PROPOSAL 044 Stage B：listenMode 单调事件序号 + 500 条环形补帧缓冲 + 35ms 流式合帧
+    let eventSeq = 0;
+    const EVENT_RING_MAX = 500;
+    const eventRing = [];
+    let pendingUpdateEvent = null;
+    let updateFlushTimer = null;
+    const broadcastPayload = (ev) => {
+        const stamped = (ev && typeof ev === "object" && ev.type !== "response")
+            ? { ...ev, seq: ++eventSeq, ts: ev.ts || Date.now() }
+            : ev;
+        if (stamped && stamped.seq) {
+            eventRing.push(stamped);
+            if (eventRing.length > EVENT_RING_MAX) eventRing.shift();
+        }
+        let payload;
+        try { payload = serializeJsonLine(stamped); } catch { return; }
+        for (const c of connections) {
+            try { c.write(payload); } catch { connections.delete(c); }
+        }
+    };
+    const flushPendingUpdate = () => {
+        if (updateFlushTimer) { clearTimeout(updateFlushTimer); updateFlushTimer = null; }
+        if (pendingUpdateEvent) {
+            const ev = pendingUpdateEvent;
+            pendingUpdateEvent = null;
+            broadcastPayload(ev);
+        }
+    };
     const output = (obj) => {
         if (!listenMode) {
             writeRawStdout(serializeJsonLine(obj));
             return;
         }
-        let payload;
-        try { payload = serializeJsonLine(obj); } catch { return; }
         if (obj && obj.type === "response" && obj.id !== undefined && responseOwner.has(obj.id)) {
             const owner = responseOwner.get(obj.id);
             responseOwner.delete(obj.id);
+            let payload;
+            try { payload = serializeJsonLine(obj); } catch { return; }
             try { owner.write(payload); } catch { connections.delete(owner); }
             return;
         }
-        for (const c of connections) {
-            try { c.write(payload); } catch { connections.delete(c); }
+        if (obj && obj.type === "message_update") {
+            const subType = obj.assistantMessageEvent && obj.assistantMessageEvent.type;
+            const isCoalesceableDelta = subType === "text_delta" || subType === "thinking_delta" || subType === "toolcall_delta" || subType === "tool_use_delta";
+            if (isCoalesceableDelta) {
+                pendingUpdateEvent = obj;
+                if (!updateFlushTimer) {
+                    updateFlushTimer = setTimeout(flushPendingUpdate, 35);
+                    if (updateFlushTimer.unref) updateFlushTimer.unref();
+                }
+                return;
+            }
         }
+        flushPendingUpdate();
+        broadcastPayload(obj);
     };
+    if (listenMode && globalThis.__teyvatRpcBridge && typeof globalThis.__teyvatRpcBridge.setEmit === "function") {
+        globalThis.__teyvatRpcBridge.setEmit((ev) => output(ev));
+    }
     const success = (id, command, data) => {
         if (data === undefined) {
             return { id, type: "response", command, success: true };
@@ -402,6 +444,7 @@ export async function runRpcMode(runtimeHost) {
                     return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
                 }
                 await session.setModel(model);
+                try { globalThis.__teyvatRpcBridge?.emitStatusPatch?.(session, true); } catch (e) { /* bridge 未装忽略 */ }
                 return success(id, "set_model", model);
             }
             case "cycle_model": {
@@ -420,6 +463,7 @@ export async function runRpcMode(runtimeHost) {
             // =================================================================
             case "set_thinking_level": {
                 session.setThinkingLevel(command.level);
+                try { globalThis.__teyvatRpcBridge?.emitStatusPatch?.(session, true); } catch (e) { /* bridge 未装忽略 */ }
                 return success(id, "set_thinking_level");
             }
             case "cycle_thinking_level": {
@@ -580,6 +624,51 @@ export async function runRpcMode(runtimeHost) {
                 }
                 return success(id, "get_commands", { commands });
             }
+            // =================================================================
+            // PROPOSAL 044 Stage B：TEYVAT 领域协议（单次快照 / 斜杠命令 / 补帧）
+            // =================================================================
+            case "get_teyvat_snapshot": {
+                const bridge = globalThis.__teyvatRpcBridge;
+                if (bridge && typeof bridge.getSnapshot === "function") {
+                    const snap = bridge.getSnapshot(session);
+                    return success(id, "get_teyvat_snapshot", { ...snap, lastSeq: eventSeq });
+                }
+                const allMsgs = session.messages || [];
+                return success(id, "get_teyvat_snapshot", {
+                    sid: process.env.PAIMON_AGENT_ID || session.sessionId,
+                    name: process.env.PAIMON_AGENT_NAME || session.sessionId,
+                    version: process.env.PAIMON_CURRENT_VERSION || "",
+                    cwd: session.sessionManager.getCwd(),
+                    sessionFile: session.sessionManager.getSessionFile(),
+                    sessionName: session.sessionManager.getSessionName(),
+                    isStreaming: session.isStreaming,
+                    model: session.model,
+                    thinkingLevel: session.thinkingLevel,
+                    contextUsage: { promptTokens: 0, contextWindow: session.model?.contextWindow || 0, pct: 0, updatedAt: Date.now() },
+                    heartState: { kind: globalThis.__genshinHeartState || "working", reason: "" },
+                    bgCount: globalThis.__genshinBgCount || 0,
+                    routedProvider: null,
+                    activeTools: [],
+                    slashCommands: [],
+                    messageCount: allMsgs.length,
+                    recentMessages: allMsgs.slice(-200),
+                    lastSeq: eventSeq,
+                });
+            }
+            case "slash_command": {
+                const raw = String(command.raw || "");
+                const bridge = globalThis.__teyvatRpcBridge;
+                if (bridge && typeof bridge.handleSlashCommand === "function") {
+                    const res = await bridge.handleSlashCommand(raw, session);
+                    return res.handled ? success(id, "slash_command", res) : error(id, "slash_command", res.error || "slash command failed");
+                }
+                return error(id, "slash_command", "rpc-bridge not installed");
+            }
+            case "replay_events": {
+                const afterSeq = Number(command.afterSeq || 0);
+                const events = eventRing.filter((e) => e && e.seq > afterSeq);
+                return success(id, "replay_events", { events, lastSeq: eventSeq });
+            }
             default: {
                 const unknownCommand = command;
                 return error(id, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
@@ -601,7 +690,10 @@ export async function runRpcMode(runtimeHost) {
         }
         unsubscribe?.();
         unsubscribeBackpressure?.();
-        // 2026-12-18 daemon 阶段 0 + PROPOSAL 044 Stage A：关闭 socket server、清理连接与 stale sockPath
+        // 2026-12-18 daemon 阶段 0 + PROPOSAL 044 Stage A/B：关闭 socket server、清理连接与 bridge emit
+        if (updateFlushTimer) { clearTimeout(updateFlushTimer); updateFlushTimer = null; }
+        pendingUpdateEvent = null;
+        try { globalThis.__teyvatRpcBridge?.setEmit?.(null); } catch { /* 清理 bridge emit */ }
         try { rpcServer?.close(); } catch { /* server 已关/未开：忽略 */ }
         for (const c of connections) { try { c.destroy(); } catch { /* 连接已断：忽略 */ } }
         connections.clear();
@@ -642,6 +734,10 @@ export async function runRpcMode(runtimeHost) {
             if (pending) {
                 pendingExtensionRequests.delete(response.id);
                 pending.resolve(response);
+                // PROPOSAL 044 Stage B：广播 ui_request_resolved，通知其他附着客户端关闭重复弹窗
+                if (listenMode) {
+                    output({ type: "teyvat:ui_request_resolved", id: response.id });
+                }
             }
             return;
         }

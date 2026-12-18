@@ -851,6 +851,13 @@ export class InteractiveMode {
         await this.rebindCurrentSession();
         // Render initial messages AFTER showing loaded resources
         this.renderInitialMessages();
+        // PROPOSAL 044 Stage B/C：attach 纯前端模式无本地 heart 器官，首次渲染后必须用远端快照同步 StatusBar（Hibernating/Waiting/Paused/Working）
+        if (process.env.PAIMON_ATTACH_SID && this.statusBar?.transition) {
+            const initHeart = globalThis.__genshinHeartState || (this.session.isStreaming ? "working" : "hibernated");
+            this.statusBar.transition(initHeart);
+            this.footer.invalidate();
+            this.ui.requestRender();
+        }
         // Set up git branch watcher (uses provider instead of footer)
         this.footerDataProvider.onBranchChange(() => {
             this.ui.requestRender();
@@ -2957,6 +2964,33 @@ export class InteractiveMode {
                 this.ui.requestRender();
                 break;
             }
+            // PROPOSAL 044 Stage B：消费后端 Worker 推送的 TEYVAT 领域事件与重启事件
+            case "teyvat:heart_state": {
+                if (event.kind && this.statusBar?.transition) {
+                    this.statusBar.transition(event.kind);
+                }
+                this.footer.invalidate();
+                this.ui.requestRender();
+                break;
+            }
+            case "teyvat:status_patch": {
+                this.footer.invalidate();
+                this.ui.requestRender();
+                break;
+            }
+            case "session_restarting": {
+                if (this.statusBar?.setMessage) this.statusBar.setMessage("Agent restarting...");
+                this.footer.invalidate();
+                this.ui.requestRender();
+                break;
+            }
+            case "session_ready": {
+                this.rebuildChatFromMessages();
+                if (this.statusBar?.transition) this.statusBar.transition(globalThis.__genshinHeartState || "working");
+                this.footer.invalidate();
+                this.ui.requestRender();
+                break;
+            }
         }
     }
     /** Extract text content from a user message */
@@ -3471,6 +3505,13 @@ export class InteractiveMode {
     handleCtrlC() {
         const now = Date.now();
         if (now - this.lastSigintTime < 500) {
+            // PROPOSAL 044 Stage B/D：attach 纯客户端模式下，后端 Worker 已在 daemon 常驻——Ctrl+C 纯 detach 退出（绝不 spawn 第二个 headless！）
+            if (process.env.PAIMON_ATTACH_SID) {
+                try { globalThis.__genshinRemoteSession?.detach?.(); } catch (e) { console.error("[god.tui/overrides/modes/interactive/interactive-mode.js] attach ctrl-c detach: " + (e?.message || e)); }
+                globalThis.__genshinDetaching = true;
+                void this.shutdown();
+                return;
+            }
             // 2026-08-20 用户需求：Ctrl+C 退出默认转后台（headless）而非停止（/u 设置可改，默认转后台）
             if (globalThis.__genshinCtrlCToBg ?? true) {
                 try {

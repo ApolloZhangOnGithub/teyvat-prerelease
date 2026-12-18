@@ -22,6 +22,7 @@ import { createAgentSessionRuntime } from "./core/agent-session-runtime.js";
 import { createAgentSessionFromServices, createAgentSessionServices, } from "./core/agent-session-services.js";
 import { formatNoModelsAvailableMessage } from "./core/auth-guidance.js";
 import { AuthStorage } from "./core/auth-storage.js";
+import { ModelRegistry } from "./core/model-registry.js";
 import { exportFromFile } from "./core/export-html/index.js";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.js";
 import { resolveCliModel, resolveModelScope } from "./core/model-resolver.js";
@@ -538,6 +539,38 @@ export async function main(args, options) {
         await showFirstTimeSetup(startupSettingsManager);
         time("firstTimeSetup");
     }
+    let runtime;
+    let autoTrustOnReloadCwd;
+    // ── teyvat PROPOSAL 044 Stage C：PAIMON_ATTACH_SID 纯前端模式 ──
+    // 完全跳过 createSessionManager / createAgentSessionServices / createAgentSessionRuntime / index.ts 与全部器官装配，
+    // 仅建轻量 SettingsManager + ModelRegistry + RemoteSession + RemoteSessionRuntime，毫秒级拉起 TUI。
+    if (process.env.PAIMON_ATTACH_SID && appMode === "interactive") {
+        const attachSid = process.env.PAIMON_ATTACH_SID;
+        const PAIMON_HOME = process.env.PAIMON_HOME || join(homedir(), ".teyvat");
+        const DAEMON_SOCK = join(PAIMON_HOME, "RuntimeCache", "daemon.sock");
+        const attachAuthStorage = AuthStorage.create();
+        const attachModelRegistry = ModelRegistry.create(attachAuthStorage, join(agentDir, "models.json"));
+        const rs = new RemoteSession(attachSid, DAEMON_SOCK);
+        await rs.connect();
+        // 对齐 /m 模型的 scoped 视图（遵循 enabledModels 与 defaultProvider 配置）
+        try {
+            let _mp = parsed.models ?? startupSettingsManager.getEnabledModels();
+            const _dp = startupSettingsManager.getDefaultProvider?.();
+            if (_dp && _mp && _mp.length > 0 && !_mp.some((p) => p === _dp || p.startsWith(_dp + "/"))) {
+                _mp = [..._mp, `${_dp}/*`];
+            }
+            if (_mp && _mp.length > 0) {
+                rs.setScopedModels(await resolveModelScope(_mp, attachModelRegistry));
+            }
+        } catch (e) { /* scopedModels 解析失败回退全量可用模型 */ }
+        runtime = new RemoteSessionRuntime(rs, {
+            cwd: (rs._state && rs._state.cwd) || cwd,
+            agentDir,
+            authStorage: attachAuthStorage,
+            settingsManager: startupSettingsManager,
+            modelRegistry: attachModelRegistry,
+        });
+    } else {
     // Decide the final runtime cwd before creating cwd-bound runtime services.
     // --session and --resume may select a session from another project, so project-local
     // settings, resources, provider registrations, and models must be resolved only after
@@ -573,7 +606,7 @@ export async function main(args, options) {
     time("createSessionManager");
     const trustStore = new ProjectTrustStore(agentDir);
     const sessionCwd = sessionManager.getCwd();
-    const autoTrustOnReloadCwd = parsed.projectTrustOverride === undefined && !hasTrustRequiringProjectResources(sessionCwd)
+    autoTrustOnReloadCwd = parsed.projectTrustOverride === undefined && !hasTrustRequiringProjectResources(sessionCwd)
         ? sessionCwd
         : undefined;
     const trustPromptMode = parsed.help || parsed.listModels !== undefined ? "print" : appMode;
@@ -698,37 +731,11 @@ export async function main(args, options) {
         };
     };
     time("createRuntime");
-    let runtime = await createAgentSessionRuntime(createRuntime, {
+    runtime = await createAgentSessionRuntime(createRuntime, {
         cwd: sessionManager.getCwd(),
         agentDir,
         sessionManager,
     });
-    // ── teyvat PROPOSAL 043 阶段 2：PAIMON_ATTACH_SID → RemoteSession ──
-    if (process.env.PAIMON_ATTACH_SID && appMode === "interactive") {
-        const attachSid = process.env.PAIMON_ATTACH_SID;
-        const PAIMON_HOME = process.env.PAIMON_HOME || join(homedir(), ".teyvat");
-        const DAEMON_SOCK = join(PAIMON_HOME, "RuntimeCache", "daemon.sock");
-        console.error(chalk.cyan(`[attach] 连 daemon → sid=${attachSid}`));
-        const rs = new RemoteSession(attachSid, DAEMON_SOCK);
-        await rs.connect();
-        console.error(chalk.cyan(`[attach] 已 attach ${attachSid}，创建 RemoteSessionRuntime`));
-        const { services: existingServices } = runtime;
-        // 2026-12-18：InteractiveMode.bindCurrentSessionExtensions 调 session.bindExtensions(bindings) ——
-        // RemoteSession 本身没有 extension 绑定管道；直接委托给刚才建好的本地 AgentSession（扩展/extensionRunner 是同一套 services）。
-        const localSession = runtime.session;
-        const rsRuntime = new RemoteSessionRuntime(rs, {
-            cwd: sessionManager.getCwd(),
-            agentDir,
-            settingsManager: existingServices.settingsManager,
-            modelRegistry: existingServices.modelRegistry,
-            // 2026-12-18：extensionRunner 不在 services 上（services 只有 cwd/agentDir/authStorage/settingsManager/modelRegistry/resourceLoader）——"
-            // 它在 AgentSession 上。改从 localSession 取。
-            extensionRunner: localSession.extensionRunner || existingServices.extensionRunner,
-            resourceLoader: existingServices.resourceLoader,
-        });
-        rs.bindExtensions = (bindings) => localSession.bindExtensions(bindings);
-        runtime = rsRuntime;
-        console.error(chalk.cyan(`[attach] RemoteSessionRuntime 就绪，启动 TUI`));
     }
     // ── end PAIMON_ATTACH_SID ────────────────────────────────────────────
     time("createAgentSessionRuntime");

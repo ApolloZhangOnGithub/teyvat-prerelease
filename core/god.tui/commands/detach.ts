@@ -15,6 +15,13 @@ import { homedir } from "node:os";
 import { spawn, execSync } from "node:child_process";
 
 export async function detachHandler(_args: any, ctx: any) {
+  // PROPOSAL 044 Stage B/D：attach 纯客户端模式下，后端 Worker 已常驻 daemon——/h 仅纯 detach 断开客户端，绝不再 spawn 第二个 headless 进程！
+  if (process.env.PAIMON_ATTACH_SID) {
+    try { (globalThis as any).__genshinRemoteSession?.detach?.(); } catch (e) { console.error("[god.tui/commands/detach.ts] attach detach: " + ((e as any)?.message || e)); }
+    (globalThis as any).__genshinDetaching = true;
+    ctx.shutdown();
+    return;
+  }
   // 2026-08-20 用户设计：/h 时对 agent 注入一条"已转后台"通知消息（用 Life Restarted 管线渲染，青绿 ✤）——
   // agent 知道自己被转 headless：用户不会看到运行过程，但运行一切不变（照常干活/收消息/回报）。
   try {

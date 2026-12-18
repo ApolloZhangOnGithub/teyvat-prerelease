@@ -447,6 +447,8 @@ case "$NAME" in
       perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- node "$PAIMON_CLI/daemon.cjs" >> "$PAIMON_HOME/LogData/_daemon/daemon.log" 2>&1 &
       for _w in $(seq 1 50); do [ -S "$PAIMON_HOME/RuntimeCache/daemon.sock" ] && break; sleep 0.1; done
     fi
+    [ -f "$PAIMON_HOME/config/env-keys.sh" ] && . "$PAIMON_HOME/config/env-keys.sh"
+    __sync_dsk 2>/dev/null || true
     _at_name=$(node --input-type=commonjs -e "try{const j=JSON.parse(require('fs').readFileSync(process.argv[1]+'/identity.json','utf8'));if(j&&j.name)console.log(j.name)}catch(e){}" "$PAIMON_HOME/IdentityData/$_at_id" 2>/dev/null)
     [ -z "$_at_name" ] && _at_name="$_at_id"
     _at_ver=$(node --input-type=commonjs -e "try{const j=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));if(j&&j.genshin)console.log(j.genshin)}catch(e){}" "$PAIMON_HOME/agent/version.json" 2>/dev/null)
@@ -454,8 +456,8 @@ case "$NAME" in
     export PAIMON_AGENT_ID="$_at_id"
     export PAIMON_AGENT_NAME="$_at_name"
     [ -n "$_at_ver" ] && export PAIMON_CURRENT_VERSION="$_at_ver"
-    # TUI 客户端（RemoteSession connect 时带 create:true → session 不在 daemon 里会自动 session_create）
-    exec node "$RUNTIME_CLI" -ne -e "$PAIMON_EXT/index.ts" --session-dir "$PAIMON_HOME/SessionData/$_at_id"
+    # PROPOSAL 044 Stage C：纯前端 TUI 客户端 —— 不加载 -e index.ts，零器官装配，直连 daemon.sock
+    exec node "$RUNTIME_CLI" -ne --session-dir "$PAIMON_HOME/SessionData/$_at_id"
     ;;
   sync)
     # [云同步已废弃 2026-09-05，PROPOSAL 036 替代] agent 单机存活，不做跨机状态同步；代码保留不删。
@@ -759,29 +761,84 @@ fi
 # 守护实例首轮即走 headless 分支（while 循环 + full-reboot 拉起 + fifo 全套都有），本进程退出释放终端。
 if [ "$MODE" = "bg" ]; then
   if [ -z "$NAME" ]; then echo "$(_l "用法: genshin bg <名字|ID>  (把离线 [O] 的 agent 直接拉成后台 [B]，不进前台)" "Usage: genshin bg <name|ID>  (start an offline agent directly as background [B])")"; exit 1; fi
-  ID=$(node --input-type=commonjs -e "
-    const list=JSON.parse(require('fs').readFileSync('$PLIST','utf8')).filter(x=>!x.archived);
-    const arg='$NAME';
+  _bg_hit=$(node --input-type=commonjs -e "
+    const list=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).filter(x=>!x.archived);
+    const arg=process.argv[2];
     const hit=list.find(x=>x.id===arg || x.name===arg);
-    if(hit) console.log(hit.id);
-  " 2>/dev/null)
+    if(hit) console.log(hit.id + '\t' + hit.name);
+  " "$PLIST" "$NAME" 2>/dev/null)
+  ID="${_bg_hit%%	*}"
+  BG_RESOLVED_NAME="${_bg_hit#*	}"
+  [ -z "$BG_RESOLVED_NAME" ] && BG_RESOLVED_NAME="$NAME"
   if [ -z "$ID" ]; then echo "$(_l "未找到agent: $NAME (bg 需要完整名字或 ID)" "Agent not found: $NAME (bg needs full name or ID)")"; exit 1; fi
   BG_RC="$PAIMON_HOME/RuntimeCache/$ID"
+  # PROPOSAL 044 Stage D：非 --standalone 时优先通过中心 daemon 拉起常驻 Worker（保留 --standalone 回退）
+  if [ "${STANDALONE:-0}" != "1" ]; then
+    _dq_bg=$(node "$PAIMON_CLI/daemon-query.cjs" "$ID" 2>/dev/null)
+    if [ "$_dq_bg" = "alive" ]; then
+      echo "$(_l " $BG_RESOLVED_NAME 已在 daemon 后台运行 — 随时用 genshin $BG_RESOLVED_NAME 进入" " $BG_RESOLVED_NAME is already running in daemon — attach with genshin $BG_RESOLVED_NAME")"
+      exit 0
+    fi
+    BG_PID=$(grep -oE '[0-9]+' "$BG_RC/main.pid" 2>/dev/null | head -1)
+    if [ -n "$BG_PID" ] && ps -p "$BG_PID" >/dev/null 2>&1; then
+      echo "$(_l " $BG_RESOLVED_NAME 已在运行（[F] 前台或 [B] 后台）—— bg 只用于拉起离线 [O] 的 agent" " $BG_RESOLVED_NAME is already running — bg is only for offline agents")"
+      exit 0
+    fi
+    if [ ! -S "$PAIMON_HOME/RuntimeCache/daemon.sock" ]; then
+      mkdir -p "$PAIMON_HOME/LogData/_daemon" 2>/dev/null
+      perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- node "$PAIMON_CLI/daemon.cjs" >> "$PAIMON_HOME/LogData/_daemon/daemon.log" 2>&1 &
+      for _w in $(seq 1 50); do [ -S "$PAIMON_HOME/RuntimeCache/daemon.sock" ] && break; sleep 0.1; done
+    fi
+    if [ -S "$PAIMON_HOME/RuntimeCache/daemon.sock" ]; then
+      _bg_res=$(node --input-type=commonjs -e '
+        const net = require("net");
+        const sock = process.argv[1], sid = process.argv[2], name = process.argv[3];
+        const c = net.createConnection(sock);
+        let buf = "";
+        const timer = setTimeout(() => { console.log("ERR:timeout"); c.destroy(); process.exit(1); }, 15000);
+        c.on("connect", () => c.write(JSON.stringify({ id: "bg1", type: "session_create", sid, name }) + "\n"));
+        c.on("data", (d) => {
+          buf += d.toString("utf8");
+          let i;
+          while ((i = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+            if (!line) continue;
+            try {
+              const o = JSON.parse(line);
+              if (o.type === "response" && o.id === "bg1") {
+                clearTimeout(timer);
+                if (o.success) console.log("OK:" + ((o.data && o.data.pid) || ""));
+                else console.log("ERR:" + (o.error || "failed"));
+                c.end(); process.exit(o.success ? 0 : 1);
+              }
+            } catch (e) { /* ignore partial */ }
+          }
+        });
+        c.on("error", (e) => { clearTimeout(timer); console.log("ERR:" + e.message); process.exit(1); });
+      ' "$PAIMON_HOME/RuntimeCache/daemon.sock" "$ID" "$BG_RESOLVED_NAME" 2>/dev/null)
+      case "$_bg_res" in
+        OK:*)
+          _dpid="${_bg_res#OK:}"
+          echo "$(_l " ✓ $BG_RESOLVED_NAME 已在 daemon 后台运行（[B]，pid ${_dpid:-?}）— attach 进前台用 genshin $BG_RESOLVED_NAME" " ✓ $BG_RESOLVED_NAME is running in daemon ([B], pid ${_dpid:-?}) — attach with genshin $BG_RESOLVED_NAME")"
+          exit 0;;
+      esac
+    fi
+  fi
   BG_PID=$(grep -oE '[0-9]+' "$BG_RC/main.pid" 2>/dev/null | head -1)
   if [ -n "$BG_PID" ] && ps -p "$BG_PID" >/dev/null 2>&1; then
-    echo "$(_l " $NAME 已在运行（[F] 前台或 [B] 后台）—— bg 只用于拉起离线 [O] 的 agent" " $NAME is already running — bg is only for offline agents")"
+    echo "$(_l " $BG_RESOLVED_NAME 已在运行（[F] 前台或 [B] 后台）—— bg 只用于拉起离线 [O] 的 agent" " $BG_RESOLVED_NAME is already running — bg is only for offline agents")"
     exit 0
   fi
   mkdir -p "$BG_RC" 2>/dev/null
   echo "{\"ts\":\"$(date -u +%FT%TZ)\",\"reason\":\"bg-launch\"}" > "$BG_RC/detached"
   rm -rf "$BG_RC/main.lock" 2>/dev/null
   rm -f "$BG_RC/main.pid" 2>/dev/null
-  echo "$(_l " 正在把 $NAME 直接拉起为后台 headless（[B]，launcher 守护循环看护，不进前台 TUI）…" " Starting $NAME as background headless ([B])…")"
-  PAIMON_HEADLESS_DAEMON=1 perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- bash "$_snap" "$NAME" </dev/null >/dev/null 2>&1 &
+  echo "$(_l " 正在把 $BG_RESOLVED_NAME 直接拉起为后台 headless（[B]，standalone 守护循环）…" " Starting $BG_RESOLVED_NAME as standalone background headless ([B])…")"
+  PAIMON_HEADLESS_DAEMON=1 perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- bash "$_snap" "$BG_RESOLVED_NAME" </dev/null >/dev/null 2>&1 &
   sleep 1.5
   BG_NEWPID=$(grep -oE '[0-9]+' "$BG_RC/main.pid" 2>/dev/null | head -1)
   if [ -n "$BG_NEWPID" ] && ps -p "$BG_NEWPID" >/dev/null 2>&1; then
-    echo "$(_l " ✓ $NAME 已后台运行（[B]，pid $BG_NEWPID）— genshin 列表可见，attach 进前台用 genshin $NAME" " ✓ $NAME is running in background ([B], pid $BG_NEWPID) — attach with genshin $NAME")"
+    echo "$(_l " ✓ $BG_RESOLVED_NAME 已后台运行（[B]，pid $BG_NEWPID）— genshin 列表可见，attach 进前台用 genshin $BG_RESOLVED_NAME" " ✓ $BG_RESOLVED_NAME is running in background ([B], pid $BG_NEWPID) — attach with genshin $BG_RESOLVED_NAME")"
   else
     echo "$(_l " ⚠ 后台启动信号已发但未确认进程 — 查看 ~/.teyvat/LogData/$ID/console.log" " ⚠ Launch attempted but not confirmed — check console.log")"
   fi

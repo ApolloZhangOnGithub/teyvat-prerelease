@@ -1,12 +1,12 @@
-// remote-session.js — PROPOSAL 043 阶段 2：RemoteSession adapter
+// remote-session.js — PROPOSAL 043/044 Stage B+C：纯前端 RemoteSession / RemoteExtensionRunner / RemoteResourceLoader
 // 连 daemon.sock → attach(sid) → 暴露兼容 AgentSession 的接口给 InteractiveMode。
-// 不依赖本地 AgentSession/agent-core，所有会话操作通过 daemon.sock RPC 转发。
+// 零器官依赖：不加载 index.ts / spirit.bio.organs/*，所有会话与领域状态通过 daemon.sock RPC 同步。
 //
 // 用法（在 main.js override 中）：
-//   if (process.env.PAIMON_ATTACH_SID) {
+//   if (process.env.PAIMON_ATTACH_SID && appMode === "interactive") {
 //     const rs = new RemoteSession(process.env.PAIMON_ATTACH_SID);
 //     await rs.connect();
-//     // 创建 RemoteSessionRuntime，传给 InteractiveMode
+//     runtime = new RemoteSessionRuntime(rs, { cwd, agentDir, authStorage, settingsManager, modelRegistry });
 //   }
 
 import net from "node:net";
@@ -22,6 +22,261 @@ let seqId = 0;
 function nextId() { return "rs" + (++seqId); }
 
 // =========================================================================
+// 只读视觉全局变量初始化（PROPOSAL 044 Stage C：取代 core.ts 在 attach 下的职责，零磁盘写入）
+// =========================================================================
+function initAttachVisualGlobals(sid, name) {
+  const attachId = String(sid || process.env.PAIMON_ATTACH_SID || process.env.PAIMON_AGENT_ID || "");
+  const attachName = String(name || process.env.PAIMON_AGENT_NAME || attachId);
+  globalThis.__genshinPersonId = attachId;
+  globalThis.__genshinPersonName = attachName;
+  globalThis.__genshinPersonDir = path.join(PAIMON_HOME, "MemoryData", attachId);
+  globalThis.__genshinRuntimeDir = path.join(PAIMON_HOME, "RuntimeCache", attachId);
+  globalThis.__genshinSessionDir = path.join(PAIMON_HOME, "SessionData", attachId);
+  if (!globalThis.__genshinLang) {
+    try {
+      const settingsPath = path.join(PAIMON_HOME, "UserAccount", "settings.json");
+      if (fs.existsSync(settingsPath)) {
+        const s = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+        globalThis.__genshinLang = s.lang === "zh" ? "zh" : "en";
+      } else {
+        globalThis.__genshinLang = "en";
+      }
+    } catch (e) {
+      globalThis.__genshinLang = "en";
+    }
+  }
+  try {
+    process.title = `genshin:${attachName}(attach,${attachId},tui)`;
+  } catch (e) { /* 标题设置失败不影响 attach */ }
+}
+
+function attachI18n(zh, en) {
+  return globalThis.__genshinLang === "zh" ? zh : en;
+}
+
+// =========================================================================
+// RemoteResourceLoader — 纯前端空壳（零扩展/器官/技能磁盘扫描）
+// =========================================================================
+class RemoteResourceLoader {
+  getExtensions() { return { extensions: [], errors: [], runtime: null }; }
+  getSkills() { return { skills: [], diagnostics: [] }; }
+  getPrompts() { return { prompts: [], diagnostics: [] }; }
+  getThemes() { return { themes: [], diagnostics: [] }; }
+  getAgentsFiles() { return { agentsFiles: [] }; }
+}
+
+// =========================================================================
+// RemoteExtensionRunner — 纯前端命令与渲染器注册表（PROPOSAL 044 Stage C）
+// 完整实现 InteractiveMode 调用的全部 8 个方法，无任何器官依赖。
+// =========================================================================
+class RemoteExtensionRunner {
+  constructor(remoteSession) {
+    this._rs = remoteSession;
+    this._commands = new Map();
+    this._registerBuiltinRemoteCommands();
+  }
+
+  _reg(name, description, handler, extra = {}) {
+    this._commands.set(name, {
+      name,
+      invocationName: name,
+      description,
+      sourceInfo: { source: "remote", path: "remote-session" },
+      handler,
+      ...extra,
+    });
+  }
+
+  _desc(longName, zh, en) {
+    return longName.padEnd(10) + attachI18n(zh, en);
+  }
+
+  _registerBuiltinRemoteCommands() {
+    const rs = this._rs;
+
+    // /h — 纯前端 detach（后端 Worker 在 daemon 常驻，不 spawn 第二个 headless）
+    this._reg("h", this._desc("hide", "断开当前窗口（agent 继续在后台运行）", "Detach window (agent keeps running in daemon)"), async (_args, ctx) => {
+      try { rs.detach(); } catch (e) { /* 忽略断开异常 */ }
+      globalThis.__genshinDetaching = true;
+      ctx?.ui?.notify?.(attachI18n("已断开窗口（agent 继续在 daemon 后台运行）", "Detached (agent keeps running in daemon)"), "info");
+      ctx?.shutdown?.();
+    });
+
+    // /q — attach 模式下纯 detach 退出窗口，提示停止后台用 genshin k
+    this._reg("q", this._desc("exit", "退出当前窗口（后台用 genshin k 停止）", "Close attach window (use genshin k to stop worker)"), async (_args, ctx) => {
+      try { rs.detach(); } catch (e) { /* 忽略断开异常 */ }
+      globalThis.__genshinDetaching = true;
+      ctx?.shutdown?.();
+    });
+
+    // /p — 路由到后端 Worker 的暂停/恢复心跳处理器
+    this._reg("p", this._desc("pause", "暂停/恢复当前 Agent", "Pause/resume agent"), async (args, ctx) => {
+      try {
+        const res = await rs.runSlashCommand(args ? `/p ${args}` : "/p");
+        if (res?.heartState) {
+          rs._applyHeartState(res.heartState);
+          rs._notifyListeners({ type: "teyvat:heart_state", ...res.heartState });
+        }
+        if (Array.isArray(res?.messages) && res.messages.length > 0) {
+          for (const m of res.messages) ctx?.ui?.notify?.(m.text || "", m.level || "info");
+        } else if (res?.error) {
+          ctx?.ui?.notify?.(res.error, "warning");
+        } else {
+          ctx?.ui?.notify?.(attachI18n("已切换暂停状态", "Toggled pause state"), "info");
+        }
+      } catch (e) {
+        ctx?.ui?.notify?.(attachI18n("后端 Worker 版本较旧，暂不支持远程 /p（重启 daemon 后生效）", "Worker predates remote /p — restart daemon first"), "warning");
+      }
+    });
+
+    // /m — 切换模型（无参弹本地交互搜索选择器；有参透传交互式精确匹配或后端切换）
+    this._reg("m", this._desc("model", "切换模型（搜索式选择器）", "Switch model (search selector)"), async (args, ctx) => {
+      const fn = globalThis.__genshinHandleModelCommand;
+      if (typeof fn === "function") {
+        await fn(args || "");
+        return;
+      }
+      ctx?.ui?.notify?.(attachI18n("模型选择器未就绪", "Model selector not ready"), "warning");
+    });
+
+    // /copy — 拷贝历史回复（树选择器）
+    this._reg("copy", this._desc("copy", "拷贝历史回复（树选择器）", "Copy a reply from history (tree selector)"), async (_args, ctx) => {
+      const fn = globalThis.__genshinHandleCopyCommand;
+      if (typeof fn === "function") {
+        await fn();
+        return;
+      }
+      ctx?.ui?.notify?.(attachI18n("复制选择器未就绪", "Copy selector not ready"), "warning");
+    });
+
+    // /login / /logout — Provider 认证菜单
+    this._reg("login", this._desc("login", "Provider 认证（OAuth / API key 菜单）", "Provider auth (OAuth / API key)"), async (args, ctx) => {
+      const fn = globalThis.__genshinHandleLoginCommand;
+      if (typeof fn === "function") {
+        await fn(args || undefined);
+        return;
+      }
+      ctx?.ui?.notify?.(attachI18n("登录菜单未就绪", "Login menu not ready"), "warning");
+    });
+    this._reg("logout", this._desc("logout", "移除已存凭证（authStorage）", "Remove stored credentials"), async (_args, ctx) => {
+      const fn = globalThis.__genshinHandleLogoutCommand;
+      if (typeof fn === "function") {
+        await fn();
+        return;
+      }
+      ctx?.ui?.notify?.(attachI18n("登出菜单未就绪", "Logout menu not ready"), "warning");
+    });
+
+    // /a — 路由到后端 Worker 的白名单授权/工具授权命令
+    this._reg("a", this._desc("authdir", "白名单授权目录 + 工具持久授权", "Whitelist dirs + persistent tool auth"), async (args, ctx) => {
+      try {
+        const res = await rs.runSlashCommand(args ? `/a ${args}` : "/a");
+        if (Array.isArray(res?.messages) && res.messages.length > 0) {
+          for (const m of res.messages) ctx?.ui?.notify?.(m.text || "", m.level || "info");
+        } else if (res?.error) {
+          ctx?.ui?.notify?.(res.error, "warning");
+        }
+      } catch (e) {
+        ctx?.ui?.notify?.(attachI18n("远程 /a 执行失败（请确认 daemon 已更新）: ", "Remote /a failed: ") + (e?.message || e), "warning");
+      }
+    });
+
+    // /s — 纯前端 TUI 显示设置面板（不依赖器官，直接改 settingsManager 并即时刷新 UI）
+    this._reg("s", this._desc("settings", "显示与视图设置面板", "Display & view settings"), async (_args, ctx) => {
+      const showList = globalThis.__genshinShowSettingsList;
+      const sm = rs.settingsManager;
+      if (typeof showList !== "function" || !sm) {
+        ctx?.ui?.notify?.(attachI18n("设置面板未就绪", "Settings panel not ready"), "warning");
+        return;
+      }
+      const g = globalThis;
+      const getItems = () => [
+        { id: "renderMode", label: attachI18n("流式渲染模式", "Render Mode"), currentValue: String(g.__piRenderMode || "line"), values: ["line", "streaming", "block"] },
+        { id: "statebarPos", label: attachI18n("状态栏位置", "StateBar Position"), currentValue: String(g.__genshinStatebarPosition ?? "footer"), values: ["footer", "messages"] },
+        { id: "footerModel", label: attachI18n("底栏模型名", "Footer Model"), currentValue: g.__genshinFooterModel !== false ? "on" : "off", values: ["on", "off"] },
+        { id: "footerVersion", label: attachI18n("底栏版本号", "Footer Version"), currentValue: g.__genshinFooterVersion !== false ? "on" : "off", values: ["on", "off"] },
+        { id: "footerBalance", label: attachI18n("底栏余额", "Footer Balance"), currentValue: g.__genshinFooterBalance === true ? "on" : "off", values: ["on", "off"] },
+        { id: "footerAge", label: attachI18n("底栏年龄", "Footer Age"), currentValue: g.__genshinFooterAge === true ? "on" : "off", values: ["on", "off"] },
+        { id: "footerTokenmaxxed", label: attachI18n("底栏履历", "Footer Tokenmaxxed"), currentValue: g.__genshinFooterTokenmaxxed === true ? "on" : "off", values: ["on", "off"] },
+        { id: "executeSummary", label: attachI18n("Execute 摘要", "Execute Summary"), currentValue: g.__genshinExecuteSummary === true ? "on" : "off", values: ["on", "off"] },
+        { id: "executeResult", label: attachI18n("Execute 结果", "Execute Result"), currentValue: String(g.__genshinExecuteResult || "all"), values: ["all", "summary", "hide"] },
+        { id: "toolOutputHide", label: attachI18n("隐藏工具输出", "Hide Tool Output"), currentValue: g.__genshinToolOutputHide === true ? "on" : "off", values: ["on", "off"] },
+      ];
+      await showList(attachI18n("显示设置 (attach)", "Display Settings (attach)"), getItems, (id, value) => {
+        const gs = sm.globalSettings || sm.settings || {};
+        if (id === "renderMode") { g.__piRenderMode = value; gs.renderMode = value; }
+        else if (id === "statebarPos") { g.__genshinStatebarPosition = value; gs.statebarPos = value; }
+        else if (id === "footerModel") { g.__genshinFooterModel = value === "on"; gs.footerModel = value === "on"; }
+        else if (id === "footerVersion") { g.__genshinFooterVersion = value === "on"; gs.footerVersion = value === "on"; }
+        else if (id === "footerBalance") { g.__genshinFooterBalance = value === "on"; gs.footerBalance = value === "on"; }
+        else if (id === "footerAge") { g.__genshinFooterAge = value === "on"; gs.footerAge = value === "on"; }
+        else if (id === "footerTokenmaxxed") { g.__genshinFooterTokenmaxxed = value === "on"; gs.footerTokenmaxxed = value === "on"; }
+        else if (id === "executeSummary") { g.__genshinExecuteSummary = value === "on"; gs.executeSummary = value === "on"; }
+        else if (id === "executeResult") { g.__genshinExecuteResult = value; gs.executeResult = value; }
+        else if (id === "toolOutputHide") { g.__genshinToolOutputHide = value === "on"; gs.toolOutputHide = value === "on"; }
+        try { sm.markModified?.(id); sm.save?.(); } catch (e) { /* 持久化失败仅保留内存态 */ }
+      });
+    });
+
+    // /c — 凭证配置入口提示
+    this._reg("c", this._desc("config", "服务与凭证配置", "Services & credentials"), async (_args, ctx) => {
+      const fn = globalThis.__genshinHandleLoginCommand;
+      if (typeof fn === "function") {
+        await fn(undefined);
+        return;
+      }
+      ctx?.ui?.notify?.(attachI18n("请用 /login 配置 Provider 凭证，或编辑 ~/.teyvat/config/env-keys.sh", "Use /login to configure provider credentials, or edit ~/.teyvat/config/env-keys.sh"), "info");
+    });
+  }
+
+  getRegisteredCommands() {
+    const out = new Map(this._commands);
+    // 合并后端快照中未在前端注册的斜杠命令（通过 runSlashCommand 透传执行）
+    for (const remoteCmd of (this._rs._slashCommands || [])) {
+      const n = remoteCmd && remoteCmd.name;
+      if (!n || out.has(n)) continue;
+      out.set(n, {
+        name: n,
+        invocationName: n,
+        description: remoteCmd.description || "",
+        sourceInfo: { source: "remote-worker", path: "worker" },
+        handler: async (args, ctx) => {
+          try {
+            const res = await this._rs.runSlashCommand(args ? `/${n} ${args}` : `/${n}`);
+            if (Array.isArray(res?.messages)) {
+              for (const m of res.messages) ctx?.ui?.notify?.(m.text || "", m.level || "info");
+            } else if (res?.error) {
+              ctx?.ui?.notify?.(res.error, "warning");
+            }
+          } catch (e) {
+            ctx?.ui?.notify?.(String(e?.message || e), "warning");
+          }
+        },
+      });
+    }
+    return Array.from(out.values());
+  }
+
+  getCommand(name) {
+    if (!name) return undefined;
+    if (this._commands.has(name)) return this._commands.get(name);
+    const hit = (this._rs._slashCommands || []).find((c) => c && c.name === name);
+    if (!hit) return undefined;
+    return this.getRegisteredCommands().find((c) => c.name === name);
+  }
+
+  getMessageRenderer(type) {
+    return getFrontendMessageRenderer(type);
+  }
+
+  getEntryRenderer(_type) { return undefined; }
+  getCommandDiagnostics() { return []; }
+  getShortcutDiagnostics() { return []; }
+  getShortcuts(_effectiveKeybindings) { return new Map(); }
+  async emitUserBash(_ev) { return undefined; }
+}
+
+// =========================================================================
 // RemoteSession — 通过 daemon.sock 驱动远端 session 的接口实现
 // =========================================================================
 class RemoteSession {
@@ -33,22 +288,32 @@ class RemoteSession {
     this._pending = new Map();   // id -> { resolve, reject, timer }
     this._listeners = [];        // subscribe listeners
     this._attached = false;
-    this._state = null;          // get_state 的缓存
-    this._messages = [];         // get_messages 的缓存
+    this._state = null;          // get_state / get_teyvat_snapshot 缓存
+    this._messages = [];         // 会话消息缓存
+    this._contextUsage = null;   // PROPOSAL 044 Stage B：后端实时 contextUsage
+    this._heartState = null;     // PROPOSAL 044 Stage B：后端实时 heart 五态
+    this._lastSeq = 0;           // PROPOSAL 044 Stage B：最近收到的事件序号
+    this._slashCommands = [];    // 后端注册斜杠命令清单
+    this._extBindings = null;    // InteractiveMode.bindExtensions 传入的 UI/shutdown 绑定
     this._sessionManager = null; // 由 RemoteSessionRuntime 设置
     this._settingsManager = null;
     this._modelRegistry = null;
     this._extensionRunner = null;
     this._resourceLoader = null;
 
-    // AgentSession 兼容属性
+    // AgentSession 兼容属性（注意：footer.js 读 this.session.state.model 与 thinkingLevel！）
+    this._model = null;
     this.agent = {
       signal: new AbortController().signal,
       streamFn: null,  // 远程模式不用本地 stream
       subscribe: () => () => {},  // 不用本地 agent event
-      state: { messages: [] },
+      state: {
+        messages: [],
+        model: null,
+        thinkingLevel: "off",
+        availableThinkingLevels: ["off", "low", "medium", "high"],
+      },
     };
-    this.model = null;           // 从 get_state 填充
     this._scopedModels = [];
     this._toolDefinitions = new Map();
     this._pendingTurnMessages = [];
@@ -69,6 +334,19 @@ class RemoteSession {
     this._turnIndex = 0;
     this._overflowRecoveryAttempted = false;
     this._retryAttempt = 0;
+  }
+
+  // ---- model 与 thinkingLevel 同步到 agent.state（修复 footer.js 显示 no-model 与 contextWindow 回退 1M） ----
+  get model() { return this._model; }
+  set model(m) {
+    this._model = m || null;
+    this.agent.state.model = this._model;
+  }
+
+  _setThinkingLevelLocal(level) {
+    const lv = level || "off";
+    this.agent.state.thinkingLevel = lv;
+    if (this._state) this._state.thinkingLevel = lv;
   }
 
   // ---- 连接 / attach ----
@@ -100,8 +378,7 @@ class RemoteSession {
       this._onceAttached = async (success, data) => {
         if (success) {
           this._attached = true;
-          // 2026-12-18：attach 后先拉初始状态（get_state/get_messages/get_commands）再 resolve
-          // （之前 _onAttached 从未被调用 → model=null、history entries 空）
+          // 2026-12-18：attach 后先拉初始状态（get_teyvat_snapshot 或降级 get_state/get_messages/get_commands）再 resolve
           try { await this._onAttached(data); } catch (e) { /* 降级：连接仍可用 */ }
           resolve();
         } else {
@@ -182,13 +459,19 @@ class RemoteSession {
       return;
     }
 
-    // agent 事件（attach 后的 RPC 事件流）—— 2026-12-18：全量转发 + 同步维护 _messages 与 _isAgentRunActive
+    // agent 事件（attach 后的 RPC 事件流）—— 2026-12-18：全量转发 + 维护 ViewStore 与 _messages
     if (typeof obj.type === "string") {
+      if (typeof obj.seq === "number" && obj.seq > this._lastSeq) this._lastSeq = obj.seq;
       if (obj.type === "agent_start") this._isAgentRunActive = true;
       if (obj.type === "agent_end" || obj.type === "agent_settled") this._isAgentRunActive = false;
       if (obj.type === "message_end" && obj.message) {
         this._messages.push(obj.message);
         this.agent.state.messages = this._messages;
+      }
+      if (obj.type === "teyvat:heart_state") {
+        this._applyHeartState(obj);
+      } else if (obj.type === "teyvat:status_patch") {
+        this._applyStatusPatch(obj);
       }
       this._notifyListeners(obj);
       return;
@@ -211,33 +494,147 @@ class RemoteSession {
     }
   }
 
+  // ---- ViewStore 同步辅助（PROPOSAL 044 Stage B） ----
+  _applyHeartState(hs) {
+    if (!hs || typeof hs !== "object") return;
+    this._heartState = hs;
+    globalThis.__genshinHeartState = hs.kind || "working";
+    if (hs.waitLabel !== undefined) globalThis.__genshinWaitLabel = hs.waitLabel;
+    if (hs.waitForUser !== undefined) globalThis.__genshinWaitForUser = !!hs.waitForUser;
+    if (hs.untilTs !== undefined) globalThis.__genshinHibernateUntilTs = hs.untilTs;
+    if (hs.untilLabel !== undefined) globalThis.__genshinHibernateUntil = hs.untilLabel;
+  }
+
+  // 老 Worker（尚无 get_teyvat_snapshot / rpc-bridge）时的只读磁盘态兜底，确保 StateBar 立即显示真实状态
+  _readDiskHeartFallback() {
+    try {
+      const rcDir = path.join(PAIMON_HOME, "RuntimeCache", this._sid);
+      const memDir = path.join(PAIMON_HOME, "MemoryData", this._sid);
+      if (fs.existsSync(path.join(rcDir, "main-hibernate"))) return { kind: "hibernated" };
+      if (fs.existsSync(path.join(rcDir, "paused")) || fs.existsSync(path.join(memDir, "paused"))) return { kind: "paused" };
+      if (fs.existsSync(path.join(rcDir, "main-resting"))) return { kind: "resting" };
+    } catch (e) { /* 只读兜底失败回退流式判定 */ }
+    return { kind: this._isAgentRunActive ? "working" : "working" };
+  }
+
+  _applyStatusPatch(patch) {
+    if (!patch || typeof patch !== "object") return;
+    if (patch.model) this.model = patch.model;
+    if (patch.thinkingLevel) this._setThinkingLevelLocal(patch.thinkingLevel);
+    if (patch.contextUsage) {
+      this._contextUsage = patch.contextUsage;
+      if (patch.contextUsage.promptTokens > 0) {
+        globalThis.__genshinPondSess = { ...(globalThis.__genshinPondSess || {}), prevPrompt: patch.contextUsage.promptTokens };
+      }
+    }
+    if (typeof patch.bgCount === "number") globalThis.__genshinBgCount = patch.bgCount;
+    if (patch.routedProvider) {
+      globalThis.__genshinRoutedProvider = patch.routedProvider.provider || "";
+      globalThis.__genshinRoutedProviderModel = patch.routedProvider.model || "";
+    }
+  }
+
+  _syncProcessTitle(name, sessionFile) {
+    try {
+      const m = sessionFile ? String(sessionFile).match(/_([a-f0-9-]+)\.jsonl$/i) : null;
+      const hash = m ? m[1].split("-").pop() : "attach";
+      process.title = `genshin:${name || this._sid}(attach,${this._sid},${hash})`;
+    } catch (e) { /* 标题设置失败不影响 attach */ }
+  }
+
   // ---- attach 后的初始化 ----
   async _onAttached(data) {
-    // 获取初始状态
+    globalThis.__genshinRemoteSession = this;
+    // PROPOSAL 044 Stage B：优先单次往返拉取完整 TEYVAT 快照；老 Worker 兼容降级到三连 RPC
+    try {
+      const snap = await this._request("get_teyvat_snapshot");
+      if (snap && typeof snap === "object") {
+        this._state = snap;
+        this.model = snap.model || null;
+        this._setThinkingLevelLocal(snap.thinkingLevel || "off");
+        this._isAgentRunActive = !!snap.isStreaming;
+        this._messages = Array.isArray(snap.recentMessages) ? snap.recentMessages : [];
+        this.agent.state.messages = this._messages;
+        // ISSUE 291 F2（debug-01 复核）：snapshot 仅带最近 200 条，若会话总数超出则补拉一次 get_messages 恢复全量历史
+        if (typeof snap.messageCount === "number" && snap.messageCount > this._messages.length) {
+          try {
+            const msgData = await this._request("get_messages");
+            if (msgData && Array.isArray(msgData.messages)) {
+              this._messages = msgData.messages;
+              this.agent.state.messages = this._messages;
+            }
+          } catch (e) { /* 补拉全量失败保留 recentMessages */ }
+        }
+        if (typeof snap.lastSeq === "number") this._lastSeq = snap.lastSeq;
+        if (snap.cwd && this._sessionManager) this._sessionManager.setCwd(snap.cwd);
+        if (Array.isArray(snap.slashCommands)) this._slashCommands = snap.slashCommands;
+        if (snap.heartState) this._applyHeartState(snap.heartState);
+        else this._applyHeartState(this._readDiskHeartFallback());
+        this._applyStatusPatch(snap);
+        this._syncProcessTitle(snap.name || (data && data.name) || process.env.PAIMON_AGENT_NAME, snap.sessionFile);
+        return;
+      }
+    } catch (e) { /* 老 Worker 不支持 get_teyvat_snapshot，降级到 get_state + get_messages */ }
+
     try {
       const state = await this._request("get_state");
       this._state = state;
       this.model = state.model || null;
+      this._setThinkingLevelLocal(state.thinkingLevel || "off");
+      this._isAgentRunActive = !!state.isStreaming;
       this.agent.state.messages = [];
+      this._applyHeartState(this._readDiskHeartFallback());
+      this._syncProcessTitle((data && data.name) || process.env.PAIMON_AGENT_NAME, state && state.sessionFile);
     } catch (e) { /* 降级 */ }
 
-    // 获取消息历史
     try {
       const msgData = await this._request("get_messages");
       this._messages = (msgData && msgData.messages) || [];
-      // 2026-12-18：InteractiveMode.getChangelogForDisplay 读 this.session.state.messages（之前未同步）
       this.agent.state.messages = this._messages;
     } catch (e) { /* 降级 */ }
 
-    // 获取工具定义
     try {
       const cmdData = await this._request("get_commands");
       if (cmdData && Array.isArray(cmdData.commands)) {
+        this._slashCommands = cmdData.commands;
         for (const cmd of cmdData.commands) {
           if (cmd.name) this._toolDefinitions.set(cmd.name, cmd);
         }
       }
     } catch (e) { /* 降级 */ }
+  }
+
+  /** 执行后端斜杠命令（/p, /m <id>, /a ...） */
+  async runSlashCommand(raw) {
+    return await this._request("slash_command", { raw: String(raw || "") });
+  }
+
+  /** 纯前端 detach：从 daemon 退订而不停止后端 Worker */
+  detach() {
+    try { this._send({ type: "detach" }); } catch (e) { /* 断开忽略 */ }
+    this.dispose();
+  }
+
+  _createCommandContext() {
+    const b = this._extBindings || {};
+    return {
+      ui: b.uiContext || {
+        notify(text) { console.error("[attach]", text); },
+        setStatus() {},
+        setWidget() {},
+      },
+      hasUI: !!b.uiContext,
+      cwd: this._sessionManager ? this._sessionManager.getCwd() : process.cwd(),
+      sessionManager: this._sessionManager,
+      modelRegistry: this._modelRegistry,
+      model: this._model,
+      isIdle: () => this.isIdle,
+      abort: () => { void this.abort(); },
+      hasPendingMessages: () => this.pendingMessageCount > 0,
+      shutdown: () => { if (typeof b.shutdownHandler === "function") b.shutdownHandler(); },
+      getContextUsage: () => this.getContextUsage(),
+      waitForIdle: () => this.waitForIdle(),
+    };
   }
 
   // ---- AgentSession 兼容接口 ----
@@ -251,10 +648,24 @@ class RemoteSession {
     };
   }
 
-  /** 发送用户消息（返回的 id 可追踪） */
+  /** 发送用户消息或分派前端/远端斜杠命令 */
   async prompt(text, options) {
+    const trimmed = typeof text === "string" ? text.trim() : "";
+    if (trimmed.startsWith("/") && this._extensionRunner && typeof this._extensionRunner.getCommand === "function") {
+      const sp = trimmed.indexOf(" ");
+      const cmdName = (sp >= 0 ? trimmed.slice(1, sp) : trimmed.slice(1)).trim();
+      const cmdArgs = sp >= 0 ? trimmed.slice(sp + 1).trim() : "";
+      const cmd = this._extensionRunner.getCommand(cmdName);
+      if (cmd && typeof cmd.handler === "function") {
+        await cmd.handler(cmdArgs, this._createCommandContext());
+        return null;
+      }
+    }
     const id = nextId();
-    this._send({ id, type: "prompt", message: text });
+    const payload = { id, type: "prompt", message: text };
+    if (options && options.streamingBehavior) payload.streamingBehavior = options.streamingBehavior;
+    if (options && options.images) payload.images = options.images;
+    this._send(payload);
     return id;
   }
 
@@ -263,8 +674,17 @@ class RemoteSession {
     this._send({ type: "abort" });
   }
 
-  /** 获取上下文用量（从最新 assistant usage 计算真实 promptTokens，而非用 messageCount 充数） */
+  /** 获取上下文用量（优先使用后端推送的实时 contextUsage，其次从最新 assistant usage 推导） */
   getContextUsage() {
+    if (this._contextUsage && this._contextUsage.promptTokens > 0) {
+      const cw = this._contextUsage.contextWindow || (this.model && this.model.contextWindow) || 0;
+      return {
+        tokens: this._contextUsage.promptTokens,
+        totalTokens: this._contextUsage.promptTokens,
+        contextWindow: cw,
+        percent: this._contextUsage.pct ?? (cw > 0 ? Math.min(100, (this._contextUsage.promptTokens / cw) * 100) : 0),
+      };
+    }
     const contextWindow = (this.model && this.model.contextWindow) || 0;
     const msgs = this._messages || [];
     let tokens = 0;
@@ -309,30 +729,36 @@ class RemoteSession {
            this._pendingNextTurnMessages.length;
   }
   get systemPrompt() { return this._state ? this._state.systemPrompt || "" : ""; }
-  // 2026-12-18：InteractiveMode 读 this.session.state.messages（changelog 判定）
+  // 2026-12-18：InteractiveMode / FooterComponent 读 this.session.state.{messages,model,thinkingLevel}
   get state() { return this.agent.state; }
   get autoCompactionEnabled() { return false; }
   get scopedModels() { return this._scopedModels; }
   set scopedModels(v) { this._scopedModels = v; }
-  get sessionFile() { return null; }
+  get sessionFile() { return this._sessionManager ? this._sessionManager.getSessionFile() : null; }
   get isStreaming() { return this._isAgentRunActive; }
   get sessionId() { return this._sid; }
 
   get extensionMode() { return "tui"; }
-  setThinkingLevel(level) { try { this._send({ id: nextId(), type: "set_thinking_level", level }); } catch (e) { console.error("[remote-session] set_thinking_level: " + ((e && e.message) || e)); } }
+  setThinkingLevel(level) {
+    this._setThinkingLevelLocal(level);
+    try { this._send({ id: nextId(), type: "set_thinking_level", level }); } catch (e) { console.error("[remote-session] set_thinking_level: " + ((e && e.message) || e)); }
+  }
   cycleThinkingLevel() { return null; }
   dispose() { this._isDisposed = true; if (this._conn) { try { this._conn.end(); } catch(e) { console.error("[remote-session] dispose: " + ((e && e.message) || e)); } } }
   setExtensionMode() {}
-  // 2026-12-18：InteractiveMode 还会调的 AgentSession 接口（batch 补齐，否则 init 链上一个一个爆）
+  // 2026-12-18：InteractiveMode 还会调的 AgentSession 接口
   get promptTemplates() { return this._promptTemplates || []; }
-  get thinkingLevel() { return (this._state && this._state.thinkingLevel) || "off"; }
+  get thinkingLevel() { return this.agent.state.thinkingLevel || (this._state && this._state.thinkingLevel) || "off"; }
   get isCompacting() { return false; }
   get isBashRunning() { return false; }
   async setModel(modelOrProvider, modelId) {
     let provider, id;
     if (modelOrProvider && typeof modelOrProvider === "object") { provider = modelOrProvider.provider; id = modelOrProvider.id; }
     else { provider = modelOrProvider; id = modelId; }
-    try { const m = await this._request("set_model", { provider, modelId: id }); if (m) this.model = m; } catch (e) { /* model 切换失败：保留旧值 */ }
+    try {
+      const m = await this._request("set_model", { provider, modelId: id });
+      if (m) this.model = m;
+    } catch (e) { /* model 切换失败：保留旧值 */ }
   }
   async steer(text) { this._send({ id: nextId(), type: "steer", message: text }); }
   async followUp(text) { this._send({ id: nextId(), type: "follow_up", message: text }); }
@@ -345,7 +771,6 @@ class RemoteSession {
     this._followUpMessages = [];
     return r;
   }
-  // 2026-12-18：InteractiveMode 还有一批 session 接口（grep 出全名单补齐）
   get messages() { return this._messages || []; }
   getSteeringMessages() { return this._steeringMessages || []; }
   getFollowUpMessages() { return this._followUpMessages || []; }
@@ -353,7 +778,7 @@ class RemoteSession {
   get followUpMode() { return "all"; }
   get retryAttempt() { return 0; }
   getAvailableThinkingLevels() { return ["off", "low", "medium", "high"]; }
-  getSessionStats() { return this._state ? { messageCount: this._state.messageCount || 0 } : {}; }
+  getSessionStats() { return this._state ? { messageCount: this._state.messageCount || this._messages.length || 0 } : {}; }
   getUserMessagesForForking() { return []; }
   async cycleModel() { return null; }
   async executeBash() { return null; }
@@ -376,7 +801,9 @@ class RemoteSession {
   abortBash() {}
   abortBranchSummary() {}
   abortCompaction() {}
-  bindExtensions() {}
+  async bindExtensions(bindings) {
+    this._extBindings = bindings || null;
+  }
   setSteeringMode() {}
   setFollowUpMode() {}
   async reload() {}
@@ -394,7 +821,7 @@ class RemoteSessionManager {
   }
   getCwd() { return this._cwd; }
   getSessionId() { return this._sid; }
-  // 2026-12-18 PROPOSAL 044：补齐 footer.js:269 等调用的 sessionManager 方法（缺失 getSessionName 曾导致每帧 TypeError 吞掉整个 Footer）
+  // 2026-12-18 PROPOSAL 044：补齐 footer.js:269 等调用的 sessionManager 方法
   getSessionName() { return (this._rs && this._rs._state && this._rs._state.sessionName) || undefined; }
   getLeafId() {
     const msgs = (this._rs && this._rs._messages) || [];
@@ -402,12 +829,11 @@ class RemoteSessionManager {
   }
   usesDefaultSessionDir() { return false; }
   appendLabelChange() {}
+  getLabel() { return undefined; }
   // 2026-12-18：get_state 返回了 sessionFile —— 必须给回去，否则 _replayPreviousSession 的 curSessionFile 排除失效
-  // （返回 null 时：排除不了当前 session 文件 → 把当前 session 自己也当「旧 session」重放 → 重复渲染「一坦」）
   getSessionFile() { return (this._rs && this._rs._state && this._rs._state.sessionFile) || null; }
   getSessionDir() { const f = this.getSessionFile(); return f ? f.replace(/\/[^/]+$/, "") : ""; }
-  // 2026-12-18：getEntries 改为从 RemoteSession._messages 动态转成 session entry 形状
-  // （InteractiveMode.renderInitialMessages 用 sessionEntryToContextMessages 渲历史，需要 {type:"message",message}）
+  // 2026-12-18：getEntries 从 RemoteSession._messages 动态转成 session entry 形状
   getEntries() {
     const msgs = this._rs._messages || [];
     return msgs.map((m, i) => ({
@@ -418,10 +844,25 @@ class RemoteSessionManager {
       message: m,
     }));
   }
-  getTree() { return { id: "remote", children: [] }; }
-  getEntry(id) { return null; }
+  // 构造标准 SessionTreeNode[]（与 SessionManager.getTree() 同构，确保 /copy TreeSelector 正常工作）
+  getTree() {
+    const entries = this.getEntries();
+    if (entries.length === 0) return [];
+    const nodes = entries.map((entry) => ({ entry, children: [], label: undefined, labelTimestamp: undefined }));
+    for (let i = 1; i < nodes.length; i++) {
+      nodes[i - 1].children.push(nodes[i]);
+    }
+    return [nodes[0]];
+  }
+  getEntry(id) {
+    if (!id || typeof id !== "string" || !id.startsWith("rm-")) return null;
+    const idx = Number(id.slice(3));
+    if (!Number.isInteger(idx) || idx < 0) return null;
+    const entries = this.getEntries();
+    return entries[idx] || null;
+  }
   isPersisted() { return false; }
-  buildSessionContext() { return { messages: this._rs._messages || [], model: this._rs.model, thinkingLevel: undefined }; }
+  buildSessionContext() { return { messages: this._rs._messages || [], model: this._rs.model, thinkingLevel: this._rs.thinkingLevel }; }
   buildContextEntries() { return this.getEntries(); }
   appendSessionInfo() {}
   newSession() {}
@@ -430,26 +871,34 @@ class RemoteSessionManager {
 }
 
 // =========================================================================
-// RemoteSessionRuntime — 兼容 AgentSessionRuntime 的远程实现
+// RemoteSessionRuntime — 兼容 AgentSessionRuntime 的纯前端远程实现（Stage C）
 // =========================================================================
 class RemoteSessionRuntime {
   constructor(remoteSession, services) {
+    initAttachVisualGlobals(remoteSession._sid, (remoteSession._state && remoteSession._state.name) || process.env.PAIMON_AGENT_NAME);
+    const resourceLoader = services.resourceLoader || new RemoteResourceLoader();
+    let extensionRunner = services.extensionRunner || new RemoteExtensionRunner(remoteSession);
+    if (services.extensionRunner && typeof services.extensionRunner.getMessageRenderer === "function") {
+      const origGetRenderer = services.extensionRunner.getMessageRenderer.bind(services.extensionRunner);
+      services.extensionRunner.getMessageRenderer = (type) => origGetRenderer(type) || getFrontendMessageRenderer(type);
+      extensionRunner = services.extensionRunner;
+    }
     this._session = remoteSession;
-    this._services = services;
+    this._services = {
+      ...services,
+      resourceLoader,
+      extensionRunner,
+    };
     this.rebindSession = null;
     this.beforeSessionInvalidate = null;
     // 设置 session 对 runtime 组件的引用
-    remoteSession.sessionManager = new RemoteSessionManager(remoteSession._sid, remoteSession);
+    const sm = new RemoteSessionManager(remoteSession._sid, remoteSession);
+    if (services.cwd) sm.setCwd(services.cwd);
+    remoteSession.sessionManager = sm;
     remoteSession.settingsManager = services.settingsManager;
     remoteSession.modelRegistry = services.modelRegistry;
-    const rawRunner = services.extensionRunner || null;
-    // 2026-12-18 PROPOSAL 044：包装 getMessageRenderer，命中纯前端渲染表兜底（覆盖 social-message/cmd-done/continuous-resume 等全部 17 种）
-    if (rawRunner && typeof rawRunner.getMessageRenderer === "function") {
-      const origGetRenderer = rawRunner.getMessageRenderer.bind(rawRunner);
-      rawRunner.getMessageRenderer = (type) => origGetRenderer(type) || getFrontendMessageRenderer(type);
-    }
-    remoteSession.extensionRunner = rawRunner;
-    remoteSession.resourceLoader = services.resourceLoader || null;
+    remoteSession.extensionRunner = extensionRunner;
+    remoteSession.resourceLoader = resourceLoader;
   }
   get session() { return this._session; }
   get services() { return this._services; }
@@ -461,10 +910,10 @@ class RemoteSessionRuntime {
   setBeforeSessionInvalidate(fn) { this.beforeSessionInvalidate = fn; }
 
   async dispose() { this._session.dispose(); }
-  async newSession(options) { return { cancelled: false }; }
-  async fork(entryId, options) { return { cancelled: false }; }
-  async switchSession(sessionPath, options) { return { cancelled: false }; }
-  async importFromJsonl(inputPath, cwdOverride) { throw new Error("import not supported in remote mode"); }
+  async newSession(_options) { return { cancelled: false }; }
+  async fork(_entryId, _options) { return { cancelled: false }; }
+  async switchSession(_sessionPath, _options) { return { cancelled: false }; }
+  async importFromJsonl(_inputPath, _cwdOverride) { throw new Error("import not supported in remote mode"); }
 }
 
-export { RemoteSession, RemoteSessionManager, RemoteSessionRuntime };
+export { RemoteSession, RemoteSessionManager, RemoteSessionRuntime, RemoteExtensionRunner, RemoteResourceLoader, initAttachVisualGlobals };
