@@ -1311,6 +1311,14 @@ case "$MODE" in
   *)
     LOCKDIR="$RUNTIME_DIR/main.lock"
     PIDFILE="$RUNTIME_DIR/main.pid"
+    # [2026-12-18] PROPOSAL 043：这个 agent 已有 daemon session（alive）→ 直接当 TUI 客户端 attach
+    # （之前 genshin <name> 只看 main.lock，daemon 里的 agent 会被当「没在跑」再起一个 launcher 实例 → 冲突）
+    if [ -S "$PAIMON_HOME/RuntimeCache/daemon.sock" ]; then
+      _dq=$(node "$PAIMON_CLI/daemon-query.cjs" "$ID" 2>/dev/null)
+      if [ "$_dq" = "alive" ]; then
+        exec bash "$_snap" attach "$ID"
+      fi
+    fi
     # 原子锁：mkdir 在 Unix 上天然原子，避免 check-then-write 竞态
     if ! mkdir "$LOCKDIR" 2>/dev/null; then
       # 锁已存在，检查持有者是否还活着
