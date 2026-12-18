@@ -356,7 +356,7 @@ case "$NAME" in
     DAEMON_SOCK="$PAIMON_HOME/RuntimeCache/daemon.sock"
     DAEMON_PIDF="$PAIMON_HOME/RuntimeCache/daemon.pid"
     _daemon_pid() { cat "$DAEMON_PIDF" 2>/dev/null; }
-    case "$2" in
+    case "$1" in
       start)
         _dp="$(_daemon_pid)"
         if [ -S "$DAEMON_SOCK" ] && [ -n "$_dp" ] && kill -0 "$_dp" 2>/dev/null; then
@@ -387,9 +387,11 @@ case "$NAME" in
       status)
         _dp="$(_daemon_pid)"
         if [ -S "$DAEMON_SOCK" ] && [ -n "$_dp" ] && kill -0 "$_dp" 2>/dev/null; then
-          echo "$(_l "  teyvat daemon 运行中 (PID $_dp)" "  teyvat daemon running (PID $_dp)") ; exit 0
+          echo "$(_l "  teyvat daemon 运行中 (PID $_dp)" "  teyvat daemon running (PID $_dp)")"
+          exit 0
         else
-          echo "$(_l "  teyvat daemon 未运行" "  teyvat daemon is not running") ; exit 1
+          echo "$(_l "  teyvat daemon 未运行" "  teyvat daemon is not running")"
+          exit 1
         fi;;
       *)
         echo "  usage: genshin daemon start|stop|status"; exit 1;;
