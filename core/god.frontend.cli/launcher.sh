@@ -350,6 +350,50 @@ case "$NAME" in
     esac
     echo "$(_l "  IM: $IM_URL" "  IM: $IM_URL")"
     exit $?;;
+  daemon)
+    # [2026-12-18] PROPOSAL 043 阶段 1：teyvat 中心 daemon 控制面（god.frontend.cli/daemon.cjs）
+    DAEMON_JS="$PAIMON_CLI/daemon.cjs"
+    DAEMON_SOCK="$PAIMON_HOME/RuntimeCache/daemon.sock"
+    DAEMON_PIDF="$PAIMON_HOME/RuntimeCache/daemon.pid"
+    _daemon_pid() { cat "$DAEMON_PIDF" 2>/dev/null; }
+    case "$2" in
+      start)
+        _dp="$(_daemon_pid)"
+        if [ -S "$DAEMON_SOCK" ] && [ -n "$_dp" ] && kill -0 "$_dp" 2>/dev/null; then
+          echo "$(_l "  teyvat daemon 已在运行 (PID $_dp)" "  teyvat daemon is already running (PID $_dp)")"
+          exit 0
+        fi
+        mkdir -p "$PAIMON_HOME/LogData/_daemon" 2>/dev/null
+        perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- node "$DAEMON_JS" >> "$PAIMON_HOME/LogData/_daemon/daemon.log" 2>&1 &
+        for _w in $(seq 1 30); do [ -S "$DAEMON_SOCK" ] && break; sleep 0.1; done
+        _dp="$(_daemon_pid)"
+        if [ -S "$DAEMON_SOCK" ]; then
+          echo "$(_l "  teyvat daemon 已启动 (PID $_dp)" "  teyvat daemon started (PID $_dp)")"
+          exit 0
+        else
+          echo "$(_l "  teyvat daemon 启动失败，见 $PAIMON_HOME/LogData/_daemon/daemon.log" "  teyvat daemon failed to start — see $PAIMON_HOME/LogData/_daemon/daemon.log")"
+          exit 1
+        fi;;
+      stop)
+        _dp="$(_daemon_pid)"
+        if [ -n "$_dp" ] && kill -0 "$_dp" 2>/dev/null; then
+          kill "$_dp" 2>/dev/null; sleep 0.3
+          kill -0 "$_dp" 2>/dev/null && kill -9 "$_dp" 2>/dev/null
+          echo "$(_l "  teyvat daemon 已停止" "  teyvat daemon stopped")"
+        else
+          echo "$(_l "  teyvat daemon 未运行" "  teyvat daemon is not running")"
+        fi
+        rm -f "$DAEMON_SOCK" 2>/dev/null; exit 0;;
+      status)
+        _dp="$(_daemon_pid)"
+        if [ -S "$DAEMON_SOCK" ] && [ -n "$_dp" ] && kill -0 "$_dp" 2>/dev/null; then
+          echo "$(_l "  teyvat daemon 运行中 (PID $_dp)" "  teyvat daemon running (PID $_dp)") ; exit 0
+        else
+          echo "$(_l "  teyvat daemon 未运行" "  teyvat daemon is not running") ; exit 1
+        fi;;
+      *)
+        echo "  usage: genshin daemon start|stop|status"; exit 1;;
+    esac;;
   sync)
     # [云同步已废弃 2026-09-05，PROPOSAL 036 替代] agent 单机存活，不做跨机状态同步；代码保留不删。
     echo "$(_l "  云同步已废弃（agent 单机存活，机间走 social 通讯）。" "  Cloud sync deprecated (agents live per-machine; cross-device via social).")"
