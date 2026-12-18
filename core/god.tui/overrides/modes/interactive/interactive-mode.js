@@ -3148,8 +3148,24 @@ export class InteractiveMode {
             // 2026-09-04 渲染修复：走 renderSessionEntries 完整管线（toolCall 调用行/Result 行/custom 消息
             // 全部正确渲染）。原 addMessageToChat 路径丢 toolCall 块——AssistantMessageComponent 只渲染
             // text/thinking，toolCall 由 renderSessionItems 单独建 ToolExecutionComponent、toolResult 匹配 updateResult。
-            this.renderSessionEntries(tail);
-            this.chatContainer.addChild(new Spacer(1));
+            // 2026-12-18（用户：「界面还是一坨」）attach 客户端：旧 session 回放要排在当前 session 消息**之前**。
+            // renderInitialMessages（init 时）已把当前 session 的 messages（get_messages）渲染进去了 →
+            // 现在清空重排：旧 session tail → 分隔线 → 当前 session entries（否则新在上、旧在下；
+            // 而且之前 getSessionFile() 返回 null → 排除不了当前 session → 把当前 session 当旧 session 重放 → 重复「一坨」）
+            if (process.env.PAIMON_ATTACH_SID) {
+                const curEntries = this.sessionManager.getEntries();
+                this.chatContainer.clear();
+                this.renderSessionEntries(tail);
+                this.chatContainer.addChild(new Spacer(1));
+                try {
+                    this.chatContainer.addChild(new DynamicBorder());
+                    this.chatContainer.addChild(new Spacer(1));
+                } catch (e) { console.error("[god.tui/overrides/modes/interactive/interactive-mode.js] replay border: " + (e?.message || e)); }
+                if (curEntries.length > 0) this.renderSessionEntries(curEntries);
+            } else {
+                this.renderSessionEntries(tail);
+                this.chatContainer.addChild(new Spacer(1));
+            }
             this.ui.requestRender();
         }
         catch (e) {

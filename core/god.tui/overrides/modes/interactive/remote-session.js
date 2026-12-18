@@ -361,8 +361,10 @@ class RemoteSessionManager {
   }
   getCwd() { return this._cwd; }
   getSessionId() { return this._sid; }
-  getSessionFile() { return null; }
-  getSessionDir() { return ""; }
+  // 2026-12-18：get_state 返回了 sessionFile —— 必须给回去，否则 _replayPreviousSession 的 curSessionFile 排除失效
+  // （返回 null 时：排除不了当前 session 文件 → 把当前 session 自己也当「旧 session」重放 → 重复渲染「一坦」）
+  getSessionFile() { return (this._rs && this._rs._state && this._rs._state.sessionFile) || null; }
+  getSessionDir() { const f = this.getSessionFile(); return f ? f.replace(/\/[^/]+$/, "") : ""; }
   // 2026-12-18：getEntries 改为从 RemoteSession._messages 动态转成 session entry 形状
   // （InteractiveMode.renderInitialMessages 用 sessionEntryToContextMessages 渲历史，需要 {type:"message",message}）
   getEntries() {

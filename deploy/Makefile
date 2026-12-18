@@ -2,6 +2,10 @@
 export PAIMON_VIA_MAKE := 1
 
 SHELL  := /bin/bash
+RED    := \033[31m
+YLW    := \033[33m
+GRN    := \033[32m
+R      := \033[0m
 ROOT   := $(shell cd "$(dir $(lastword $(MAKEFILE_LIST)))" && pwd)
 DEV    := $(ROOT)/../A.core
 CORE   := $(DEV)
@@ -202,15 +206,24 @@ _dev-minutely: _integrity
 	if [ -f "$$DST_README" ] && ! diff -q "$$SRC_README" "$$DST_README" >/dev/null 2>&1; then \
 		echo -e "  ${YLW}ERROR: README.md differs from README_dev.md — was it manually edited? trash it first${R}"; exit 1; \
 	fi; \
+	if [ "$${ALLOW_PUSH_FAIL:-}" != "1" ]; then \
+		if (cd "$(DEV)" && git fetch origin main 2>/dev/null); then \
+			if ! (cd "$(DEV)" && git merge-base --is-ancestor origin/main HEAD 2>/dev/null); then \
+				echo -e "  ${RED}ERROR: A.core 本地分支与 origin/main 已分叉（无法 fast-forward push），拒绝继续构建！先对齐 origin/main（或显式 ALLOW_PUSH_FAIL=1 跳过）${R}"; exit 1; \
+			fi; \
+		fi; \
+	fi; \
 	cp "$$SRC_README" "$$DST_README"; \
 	echo "[$$(date '+%Y-%m-%d %H:%M:%S')] $$PAIMON_VER  [$$committer]  $$msg" >> "$(ROOT)/../Makelogs_Minutely.KEYLOGS"; \
 	echo "  $$detail" >> "$(ROOT)/../Makelogs_Minutely.KEYLOGS"; \
 	echo "" >> "$(ROOT)/../Makelogs_Minutely.KEYLOGS"; \
 	echo "$$TODAY $$COUNT $$REL_VER" > "$$COUNTER_FILE"; \
-	cd "$(DEV)" && eval "$$(bash "$(DEPLOY)/git-app-identity.sh" 2>/dev/null)" 2>/dev/null; git add -A && (git diff --cached --quiet || git -c user.name="$${GIT_APP_NAME:-$$committer}" -c user.email="$${GIT_APP_EMAIL:-$${committer}@localhost}" commit -m "$$PAIMON_VER" -m "[$$committer] $$msg" -m "$$detail") || { echo -e "  ${RED}git add/commit FAILED —— 停止部署（index.lock / hook / gpg？）${R}"; exit 1; }; \
-	(cd "$(DEV)" && git fetch origin main 2>/dev/null; cd "$(DEV)" && git diff --quiet origin/main..HEAD 2>/dev/null || { echo -e "  pushing $$PAIMON_VER..."; cd "$(DEV)" && if [ -n "$$GIT_APP_TOKEN" ]; then PUSH_OUT=$$(git -c "http.extraHeader=AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$GIT_APP_TOKEN" | base64)" push "https://github.com/ApolloZhangOnGithub/teyvat-dev.git" main 2>&1); else PUSH_OUT=$$(git push origin main 2>&1); fi; PUSH_RC=$$?; echo "$$PUSH_OUT" | sed 's/^/  /'; if [ $$PUSH_RC -eq 0 ]; then echo -e "  ${GRN}pushed（author=$${GIT_APP_NAME:-$$committer}）${R}"; else echo -e "  ${RED}push FAILED (rc=$$PUSH_RC) —— 本地有 $$PAIMON_VER 但远端没有！先查网络/权限，再手动 push（不然后续版本会和远端分叉）${R}"; fi; }); \
-	echo "[$$(date +%H:%M:%S)] git done"; \
+	cd "$(DEV)" && eval "$$(bash "$(DEPLOY)/git-app-identity.sh" 2>/dev/null)" 2>/dev/null; git add -A && (git diff --cached --quiet || git -c user.name="$${GIT_APP_NAME:-$$committer}" -c user.email="$${GIT_APP_EMAIL:-$${committer}@localhost}" commit -m "$$PAIMON_VER" -m "[$$committer] $$msg" -m "$$detail") || { trash "$$DST_README" 2>/dev/null || true; echo -e "  ${RED}git add/commit FAILED —— 停止部署（index.lock / hook / gpg？）${R}"; exit 1; }; \
+	PUSH_FAILED=0; \
+	(cd "$(DEV)" && git fetch origin main 2>/dev/null || true; cd "$(DEV)" && [ "$$(git rev-parse origin/main 2>/dev/null)" = "$$(git rev-parse HEAD)" ] || { echo -e "  pushing $$PAIMON_VER..."; cd "$(DEV)" && if [ -n "$$GIT_APP_TOKEN" ]; then PUSH_OUT=$$(git -c "http.extraHeader=AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$GIT_APP_TOKEN" | base64)" push "https://github.com/ApolloZhangOnGithub/teyvat-dev.git" main 2>&1); else PUSH_OUT=$$(git push origin main 2>&1); fi; PUSH_RC=$$?; echo "$$PUSH_OUT" | sed 's/^/  /'; if [ $$PUSH_RC -eq 0 ]; then git fetch origin main 2>/dev/null || true; echo -e "  ${GRN}pushed（author=$${GIT_APP_NAME:-$$committer}）${R}"; else echo -e "  ${RED}ERROR: push FAILED (rc=$$PUSH_RC) —— 本地有 $$PAIMON_VER 但远端没有！禁止静默跳过（离线构建才显式传 ALLOW_PUSH_FAIL=1）${R}"; exit 1; fi; }) || PUSH_FAILED=1; \
 	trash "$$DST_README" 2>/dev/null || true; \
+	if [ "$$PUSH_FAILED" -ne 0 ] && [ "$${ALLOW_PUSH_FAIL:-}" != "1" ]; then exit 1; fi; \
+	echo "[$$(date +%H:%M:%S)] git done"; \
 	PAIMON_VER="$$PAIMON_VER" PAIMON_CHANNEL="minutely" bash "$(DEPLOY)/install.sh" || { echo "  install.sh FAILED —— 部署未完成，别信下面的 install done"; exit 1; }; \
 	node "$(DEPLOY)/check-imports.mjs" || { echo "  import check FAILED — override exports broken"; exit 1; }; \
 	~/.teyvat/auto-backup.sh >/dev/null 2>/dev/null || echo "  auto-backup skipped"; \
