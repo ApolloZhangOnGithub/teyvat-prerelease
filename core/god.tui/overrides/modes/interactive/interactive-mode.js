@@ -3124,7 +3124,9 @@ export class InteractiveMode {
             }
             if (!sessionFile || !fs.existsSync(sessionFile)) { _rlog("SKIP: no sessionFile found"); return; }
             _rlog(`REPLAY: ${path.basename(sessionFile)} (${fs.statSync(sessionFile).size} bytes)`);
-            const PREV_LIMIT = 50; // 只重放最近 50 条渲染类 entry（参考 prime-agent limitTranscript，防大 session 卡顿）
+            // 2026-12-18 用户定稿：attach / 接管后不能只剩 50 条（「历史全没了」）→ 回放上限放大到 2000
+            // （覆盖典型 session 的全部 renderable entries；旧 session 实测 639 条，可以全量回放）
+            const PREV_LIMIT = 2000;
             const lines = fs.readFileSync(sessionFile, "utf8").split("\n").filter(Boolean);
             const renderable = [];
             for (const line of lines) {
