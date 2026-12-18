@@ -518,8 +518,8 @@ async function handleInput(input: string, personDir: string): Promise<string> {
     const freshApp = await loadApp(app.name) || app;
     state.currentApp = freshApp.name;
     const appState = state.appStates[freshApp.name] ?? {};
-    // Safari 进入时自动启动浏览器服务
-    if (freshApp.name === "Safari") {
+    // Safari 进入时自动启动浏览器服务（safari.ts 的 name 为小写 "safari"，大小写不敏感匹配）
+    if (String(freshApp.name || "").toLowerCase() === "safari") {
       startBrowserIfNeeded();
       const result = await freshApp.onOpen(appState, personDir);
       state.appStates[freshApp.name] = result.state;

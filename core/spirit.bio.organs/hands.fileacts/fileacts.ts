@@ -756,7 +756,8 @@ export default function (pi: ExtensionAPI) {
     }
 
     // ── 语法检查（edit/write 共用）──
-    async function syntaxCheck(filePath: string, result: any) {
+    // 返回前置告警文本（通过 tool_result 返回值 { content: [...] } 直接注入工具结果，不再读不存在的 event.result.content）
+    async function syntaxCheck(filePath: string): Promise<string | null> {
       const ext = filePath.split(".").pop()?.toLowerCase();
       // 2026-09-13（debug-01 系统检查）：.ts/.tsx 原用 `npx tsc --noEmit "<file>"`。tsc 在「命令行给了文件」时
       // **不加载 tsconfig**；而 A.core/tsconfig.json 于 09-13 22:12 出现后 → 每次都 TS5112 且 exit=1
@@ -787,42 +788,42 @@ export default function (pi: ExtensionAPI) {
           });
           if (st.code !== 0) {
             const err = st.err.slice(0, 500);
-            if (st.enoent || st.code === 127 || /command not found/.test(err)) return;
+            if (st.enoent || st.code === 127 || /command not found/.test(err)) return null;
             // 2026-09-23（用户：bun "already declared" 等错误末尾会重复列一次出错源码行）——剥掉末尾重复的源码帧
             let _errClean = err;
             const _errLines = err.split("\n");
             while (_errLines.length && _errLines[_errLines.length - 1].trim() === "") _errLines.pop();
             if (_errLines.length && /^\s*\d+\s*\|/.test(_errLines[_errLines.length - 1])) {
               const _last = _errLines[_errLines.length - 1].trim();
-              if (_errLines.slice(0, -1).some((l) => l.trim() === _last)) _errClean = _errLines.join("\n").trimEnd();
+              if (_errLines.slice(0, -1).some((l) => l.trim() === _last)) {
+                _errLines.pop();
+                _errClean = _errLines.join("\n").trimEnd();
+              }
             }
-            // 2026-09-22（用户怒批：syntax-error 跟着用户消息乱出来，而不是在检查时直接注入）：
-            // 旧 result.content.push 推到错误对象（result=event，但真正的内容在 event.result.content）→ 结果里看不到；
-            // 只剩 sendCustomMessage 发的独立 notice（绿色、延迟、跟着别的消息后面出现）。
-            // 改：unshift 进 event.result.content（同 DNA 装配反馈，模型/用户立即可见），不再发独立消息。
-            const _resContent = (result as any)?.result?.content;
-            if (Array.isArray(_resContent)) {
-              _resContent.unshift({ type: "text", text: i18n(`WARN: 语法错误:\n${_errClean}\n请立即修复。`, `WARN: Syntax error:\n${_errClean}\nPlease fix immediately.`) });
-            } else {
-              // 兑底：拿不到 result.content 时仍然发一条 system 提示（不触发新 turn）
-              try { sendCustomMessage(pi, "syntax-error", i18n(`WARN: 语法错误 ${basename(filePath)}:\n${_errClean}`, `WARN: Syntax error in ${basename(filePath)}:\n${_errClean}`)); } catch (e) { console.error("[spirit.bio.organs/hands.fileacts/fileacts.ts] " + ((e as any)?.message || e)); }
-            }
+            return i18n(`WARN: 语法错误:\n${_errClean}\n请立即修复。`, `WARN: Syntax error:\n${_errClean}\nPlease fix immediately.`);
           }
         } catch (e: any) { console.error("[spirit.bio.organs/hands.fileacts/fileacts.ts] syntaxCheck execFile: " + ((e as any)?.message || e)); }
       }
+      return null;
     }
+
+    const prependNotices: string[] = [];
 
     // ── write 后语法检查 ──
     if (event.toolName === "write" && !event.isError) {
       const path = (event.input as any)?.path ?? (event.input as any)?.file_path;
-      if (path && !isExempt(path)) await syntaxCheck(path, event);
+      if (path && !isExempt(path)) {
+        const synWarn = await syntaxCheck(path);
+        if (synWarn) prependNotices.push(synWarn);
+      }
     }
 
     if (event.toolName === "edit" && !event.isError) {
       const path = (event.input as any)?.path ?? (event.input as any)?.file_path;
       if (!path || isExempt(path)) return;
 
-      await syntaxCheck(path, event);
+      const synWarn = await syntaxCheck(path);
+      if (synWarn) prependNotices.push(synWarn);
 
       // 编辑 DNA 文件后自动装配（promotor.dna 声明 + CHRs/*.CHR 内容）
       if (path.endsWith(".dna") || path.endsWith(".CHR")) {
@@ -834,20 +835,12 @@ export default function (pi: ExtensionAPI) {
             execFile("bun", ["spirit.bio.gene/polymerase.ts"], { encoding: "utf8", timeout: 10000, cwd: root }, (_err: any, stdout: any) => resolveTr(String(stdout || "")));
           });
           if (out.includes("✗ error") || out.includes("WARN:")) {
-            // 直接追加到 event 结果，模型立即可见（防御 event.result.content 缺失）
+            // 直接前置注入到 tool_result 返回内容，模型立即可见
             const lines = out.split("\n").filter((l: string) => l.includes("✗") || l.includes("WARN:"));
-            const rc = (event as any)?.result?.content;
-            if (Array.isArray(rc)) {
-              rc.unshift({ type: "text", text: i18n(`\nDNA 装配反馈:\n${lines.join("\n")}`, `\nDNA assembly feedback:\n${lines.join("\n")}`) });
-            }
+            prependNotices.push(i18n(`DNA 装配反馈:\n${lines.join("\n")}`, `DNA assembly feedback:\n${lines.join("\n")}`));
           }
         } catch (e: any) {
-          const rc = (event as any)?.result?.content;
-          if (Array.isArray(rc)) {
-            rc.unshift({ type: "text", text: i18n(`\nDNA 装配失败: ${e.message}`, `\nDNA assembly failed: ${e.message}`) });
-          } else {
-            console.error("[spirit.bio.organs/hands.fileacts/fileacts.ts] DNA assembly failed: " + (e?.message || e));
-          }
+          prependNotices.push(i18n(`DNA 装配失败: ${e.message}`, `DNA assembly failed: ${e.message}`));
         }
       }
 
@@ -896,11 +889,11 @@ export default function (pi: ExtensionAPI) {
     // DEPRECATED: CHANGELOG 已退役（见 COMPANIONS 注释）。保留不删，向后兼容（默认关闭，见 COMPANIONS_ON）。
     if (COMPANIONS_ON && event.toolName === "write" && !event.isError) {
       const path = (event.input as any)?.path ?? (event.input as any)?.file_path;
-      if (!path || isExempt(path)) return;
-
-      const clPath = `${path}.CHANGELOG`;
-      if (!(await exists(clPath))) {
-        await appendFile(clPath, `[${fmt()}] created\n`, "utf8").catch(() => {});
+      if (path && !isExempt(path)) {
+        const clPath = `${path}.CHANGELOG`;
+        if (!(await exists(clPath))) {
+          await appendFile(clPath, `[${fmt()}] created\n`, "utf8").catch(() => {});
+        }
       }
     }
 
@@ -945,6 +938,14 @@ export default function (pi: ExtensionAPI) {
         await appendFile(ntPath, `[${fmt()}] ${basename(mv.src)} → ${basename(newPath)}\n`, "utf8").catch(() => {});
       // .LOCATIONTRACE generation removed
       }
+    }
+
+    if (prependNotices.length > 0) {
+      const origContent = Array.isArray((event as any)?.content) ? (event as any).content : [];
+      return {
+        content: [...prependNotices.map((text) => ({ type: "text" as const, text })), ...origContent],
+        details: (event as any).details,
+      };
     }
   });
 

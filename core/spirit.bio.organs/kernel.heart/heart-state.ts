@@ -138,7 +138,7 @@ function exitState(cur: Heart): void {
     try {
       const pid = personId();
       if (pid) require("fs").unlinkSync(join(runtimeCacheDir(pid), "main-resting"));
-    } catch (e) { console.error("[spirit.bio.organs/kernel.heart/heart-state.ts] " + ((e as any)?.message || e)); }
+    } catch (e) { if ((e as any)?.code !== "ENOENT") console.error("[spirit.bio.organs/kernel.heart/heart-state.ts] " + ((e as any)?.message || e)); }
     // 离开 resting 一律清 wait 显示全局量（此前只有 wait 工具自身路径清理，
     // 被打断路径会残留 __genshinWaitLabel/__genshinWaitForUser）
     (globalThis as any).__genshinWaitLabel = null;
@@ -158,6 +158,22 @@ function exitState(cur: Heart): void {
 function enterState(to: Heart): void {
   // 状态进入动作：只设 UI status。不做 abort——状态守卫在各工具 execute 入口。
   try { setStatus(to.kind as any); } catch (e) { console.error("[spirit.bio.organs/kernel.heart/heart-state.ts] " + ((e as any)?.message || e)); }
+}
+
+/** 关机时仅释放当前状态持有的定时器（不改 heartState，遵守 2026-09-24 不切 paused 约定） */
+export function clearActiveHeartTimers(): void {
+  if (_heart.kind === "resting") {
+    clearTimeout(_heart.resumeTimer);
+    clearInterval(_heart.countdownTimer);
+  } else if (_heart.kind === "hibernated") {
+    if (_heart.unloadTimer) clearTimeout(_heart.unloadTimer);
+  } else if (_heart.kind === "error-backoff") {
+    clearTimeout(_heart.retryTimer);
+  }
+  if (_limits.timeLimitTimer) {
+    clearTimeout(_limits.timeLimitTimer);
+    _limits.timeLimitTimer = null;
+  }
 }
 
 export function transition(to: Heart): void {

@@ -733,19 +733,22 @@ export default function kernelMain(pi: ExtensionAPI) {
     // 死代码 + 过期路径，双份误导（后来人会以为存在部署检测机制）。真要恢复的话，路径按当前布局
     // （A.core/spirit.bio.organs）判断，并且必须真正消费这个值。
 
-    // ── 反方向健康检查：主意识定时监控 hc/sc 是否存活 ──
+    // ── 反方向健康检查：主意识定时监控 hc/sc 是否存活（仅在句柄实际存在时启定时器，避免空轮询）──
     if (role === "main") {
       // session_start 可能重复触发（reload/rebind），先清旧 interval，否则堆积后 execSync 会磨死事件循环
-      try { clearInterval((globalThis as any).__genshinHealthInterval); } catch (e) { console.error("[spirit.bio.organs/kernel.core/core.ts] " + ((e as any)?.message || e)); }
-      const _hcInterval = setInterval(() => {
-        try {
-          const h = (globalThis as any).__genshinHippocampusHandle;
-          if (h && !h.isRunning()) { h.start().catch(() => {}); }
-          const s = (globalThis as any).__genshinMetaconsciousnessHandle;
-          if (s && !s.isRunning()) { s.start().catch(() => {}); }
-        } catch (e) { console.error("[spirit.bio.organs/kernel.core/core.ts] " + ((e as any)?.message || e)); }
-      }, 30000);
-      (globalThis as any).__genshinHealthInterval = _hcInterval;
+      try { clearInterval((globalThis as any).__genshinHealthInterval); (globalThis as any).__genshinHealthInterval = null; } catch (e) { console.error("[spirit.bio.organs/kernel.core/core.ts] " + ((e as any)?.message || e)); }
+      if ((globalThis as any).__genshinHippocampusHandle || (globalThis as any).__genshinMetaconsciousnessHandle) {
+        const _hcInterval = setInterval(() => {
+          try {
+            const h = (globalThis as any).__genshinHippocampusHandle;
+            if (h && !h.isRunning()) { h.start().catch(() => {}); }
+            const s = (globalThis as any).__genshinMetaconsciousnessHandle;
+            if (s && !s.isRunning()) { s.start().catch(() => {}); }
+          } catch (e) { console.error("[spirit.bio.organs/kernel.core/core.ts] " + ((e as any)?.message || e)); }
+        }, 30000);
+        if (typeof (_hcInterval as any)?.unref === "function") (_hcInterval as any).unref();
+        (globalThis as any).__genshinHealthInterval = _hcInterval;
+      }
     }
   });
 

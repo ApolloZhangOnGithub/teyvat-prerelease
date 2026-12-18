@@ -8,6 +8,7 @@ mkdirSync(DATA_DIR, { recursive: true });
 
 const db = new Database(join(DATA_DIR, "sync.db"));
 db.exec("PRAGMA journal_mode = WAL");
+db.exec("PRAGMA busy_timeout = 5000");
 db.exec("PRAGMA foreign_keys = ON");
 
 db.exec(`
@@ -59,6 +60,8 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_messages_to ON messages(github_id, to_person, delivered);
+  CREATE INDEX IF NOT EXISTS idx_messages_github_id ON messages(github_id, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_messages_from_json ON messages(github_id, json_extract(payload, '$.from'), id DESC);
   CREATE INDEX IF NOT EXISTS idx_locks_heartbeat ON locks(heartbeat);
 
   -- IM 收藏（2026-09-14：跨设备同步，替代前端 localStorage）
@@ -274,10 +277,6 @@ export const stmt = {
     SELECT person_id, device_id, acquired_at, heartbeat FROM locks WHERE github_id = ?
   `),
 
-  getAllLocks: db.prepare(`
-    SELECT person_id, device_id, acquired_at, heartbeat FROM locks WHERE github_id = ?
-  `),
-
   expireMessages: db.prepare(`
     DELETE FROM messages WHERE created_at < datetime('now', '-90 days')
   `),
@@ -380,3 +379,10 @@ export const stmt = {
     VALUES (?, ?, ?, ?, ?, ?)
   `),
 };
+
+// 事务化拉取并标记已投递：防止并发 /messages/pending 或 WS 重连重复投递同一批消息
+export const pullAndMarkDelivered = db.transaction((githubId: number, personId: string): any[] => {
+  const rows = stmt.pullMessages.all(githubId, personId) as any[];
+  for (const r of rows) stmt.markDelivered.run(r.id);
+  return rows;
+});

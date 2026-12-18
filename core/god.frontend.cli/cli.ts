@@ -228,8 +228,9 @@ function cmdList(filter='list') {
     renderRow(p, s, num);
     if(process.stdout.isTTY&&(i+1)%10===0&&i+1<list.length){
       process.stdout.write(D+'  -- Enter 继续, q/Esc 退出 --'+R);
-      const buf=Buffer.alloc(64); try{ fs.readSync(0,buf,0,64,0) }catch (e) { console.error("[god.frontend.cli/cli.ts] " + ((e as any)?.message || e)); }
-      if(buf[0]===0x1b||buf.toString().trim().toLowerCase()==='q') process.exit(0);
+      const buf=Buffer.alloc(64); let n=0;
+      try{ n=fs.readSync(0,buf,0,64,null) }catch (e) { console.error("[god.frontend.cli/cli.ts] " + ((e as any)?.message || e)); }
+      if((n>0&&buf[0]===0x1b)||buf.subarray(0,n).toString('utf8').trim().toLowerCase()==='q') process.exit(0);
       process.stdout.write('\r'+' '.repeat(50)+'\r');
     }
   }
@@ -380,10 +381,9 @@ function enterAgent(name: string, mode='') {
 
   // Mobile
   if(mode==='mobile'){
-    const devCli=path.join(EXT,'god.frontend.cli','cli.ts');
-    // 2026-09-11（prime-agent）：原来是 execSync 拼 shell —— 虽然 id/pname 此刻都受校验（8 位 hex / 名字正则），
-    // 但一旦上游放宽校验就变成注入面。改为 argv 数组（不经 shell），语义一致。
-    try{ spawnSync(process.execPath, [devCli, mode, id as string, pname as string],{stdio:'inherit'}) }catch (e) { console.error("[god.frontend.cli/cli.ts] " + ((e as any)?.message || e)); }
+    const mobileScript=path.join(EXT,'god.frontend.cli','mobile.cjs');
+    // 2026-09-11（prime-agent）：argv 数组不经 shell；修正指向 mobile.cjs（原指向 cli.ts 导致无限递归 fork）
+    try{ spawnSync('node', [mobileScript, id as string, pname as string],{stdio:'inherit'}) }catch (e) { console.error("[god.frontend.cli/cli.ts] " + ((e as any)?.message || e)); }
     process.exit(0);
   }
 

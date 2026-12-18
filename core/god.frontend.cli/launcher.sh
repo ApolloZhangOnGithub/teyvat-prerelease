@@ -1355,16 +1355,28 @@ if [ -t 0 ]; then
   esac
 fi
 
-# 确认后更新 lastSeen
+# 确认后更新 lastSeen（参数走 process.argv + 原子写入，不拼接进 JS 字符串）
 if [ -n "$ENTRY" ]; then
-  node --input-type=commonjs -e "
-    const fs = require('fs');
-    const list = JSON.parse(fs.readFileSync('$PLIST','utf8'));
-    const p = list.find(x=>x.id==='$ID');
-    if(p && !p.archived){p.lastSeen=new Date().toISOString();
-      try{const idPath=require('os').homedir()+'/.teyvat/IdentityData/$ID/identity.json';const idData=JSON.parse(require('fs').readFileSync(idPath,'utf8'));idData.lastSeen=p.lastSeen;require('fs').writeFileSync(idPath,JSON.stringify(idData,null,2));}catch{}
-      fs.writeFileSync('$PLIST',JSON.stringify(list,null,2));}
-  "
+  node --input-type=commonjs -e '
+    const fs = require("fs");
+    const plist = process.argv[1], id = process.argv[2], ph = process.argv[3];
+    const list = JSON.parse(fs.readFileSync(plist, "utf8"));
+    const p = list.find(x => x.id === id);
+    if (p && !p.archived) {
+      p.lastSeen = new Date().toISOString();
+      try {
+        const idPath = ph + "/IdentityData/" + id + "/identity.json";
+        const idData = JSON.parse(fs.readFileSync(idPath, "utf8"));
+        idData.lastSeen = p.lastSeen;
+        const idTmp = idPath + ".tmp." + process.pid;
+        fs.writeFileSync(idTmp, JSON.stringify(idData, null, 2));
+        fs.renameSync(idTmp, idPath);
+      } catch { /* identity.json 缺失不阻断启动 */ }
+      const pTmp = plist + ".tmp." + process.pid;
+      fs.writeFileSync(pTmp, JSON.stringify(list, null, 2));
+      fs.renameSync(pTmp, plist);
+    }
+  ' "$PLIST" "$ID" "$PAIMON_HOME"
 fi
 
 # ── 扩展：显式指定，不自动发现 ──

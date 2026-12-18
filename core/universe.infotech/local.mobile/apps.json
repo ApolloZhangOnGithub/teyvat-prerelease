@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-18T17:54:55.587Z",
+  "generated": "2026-12-18T18:29:59.141Z",
   "apps": [
     {
       "name": "amap",
@@ -32,8 +32,8 @@
       "name": "bilibili",
       "dir": "bilibili",
       "tier": "apps",
-      "build": 17,
-      "md5": "ff932a00d2aae10b791f78bf19edd1f2",
+      "build": 18,
+      "md5": "3e8b460df593254d5348e4fd633ea57d",
       "file": "bilibili.ts",
       "handler": "code"
     },
@@ -68,8 +68,8 @@
       "name": "ipod",
       "dir": "ipod",
       "tier": "apps",
-      "build": 14,
-      "md5": "640e0c0595c471a532ffea8f47427711",
+      "build": 15,
+      "md5": "491cde91cea356e032da23764b32b8bb",
       "file": "ipod.ts",
       "handler": "code"
     },

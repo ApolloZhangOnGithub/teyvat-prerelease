@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 // check-esm-require.cjs — ESM 文件里的裸 require 检查（2026-09-14 dev-01 从 Makefile 内联段抽出成独立脚本，
 // 原内联版的多行续行 + 行尾注释在 make/bash 两层转义下极度脆弱——今晚连续三次 Error 127/零匹配的根源）。
-// 规则：扫描 god.tui/{overrides,ui_elements,commands} 的 .js/.ts：
+// 规则：扫描 god.tui/{overrides,ui_elements,commands} 的 .js/.ts（含 overrides/pi-dist，pi-coding-agent 为纯 ESM）：
 //   含 require( 且无 createRequire → 统计非注释 require 行 → >0 判 FAIL。
-// 例外：overrides/pi-dist/** 是 pi 原文件镜像（require 是 pi 自身形态），不检查。
 const fs = require("fs");
 const path = require("path");
 
@@ -16,7 +15,6 @@ function* walk(dir) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name);
     if (e.isDirectory()) {
-      if (p.includes("pi-dist")) continue; // pi 原文件镜像——require 是 pi 自身形态，不检查
       yield* walk(p);
     } else if (/\.(js|ts)$/.test(e.name)) yield p;
   }

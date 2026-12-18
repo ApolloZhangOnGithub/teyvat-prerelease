@@ -1,6 +1,6 @@
 // 文档: B.docs/Dev.Common/Wiki/Services(God Level Support).WIKI
 import { Hono } from "hono";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { cors } from "hono/cors";
 import { bodyLimit } from "hono/body-limit";
@@ -9,7 +9,7 @@ import { WebSocketServer } from "ws";
 import { authRouter, authMiddleware, resolveUser } from "./auth.ts";
 import { syncRouter } from "./sync.ts";
 import { messagingRouter, registerWs, routeMessage } from "./messaging.ts";
-import { stmt } from "./db.ts";
+import { stmt, pullAndMarkDelivered } from "./db.ts";
 import { uploadFile, downloadFile, cleanupExpiredShares } from "./files.ts";
 
 const app = new Hono();
@@ -60,8 +60,10 @@ app.get("/im/", (c) => {
 });
 app.get("/im/:file", (c) => {
   const name = (c.req.param("file") || "").replace(/[^A-Za-z0-9._-]/g, "");   // 防目录穿越
+  if (!name || name === "." || name === ".." || name.includes("..")) return c.text("not found", 404);
   const f = join(IM_STATIC_DIR, name);
-  if (!name || !existsSync(f)) return c.text("not found", 404);
+  if (!existsSync(f)) return c.text("not found", 404);
+  try { if (!statSync(f).isFile()) return c.text("not found", 404); } catch { return c.text("not found", 404); }
   const ext = (name.split(".").pop() || "").toLowerCase();
   return c.body(readFileSync(f), 200, { "Content-Type": IM_MIME[ext] || "application/octet-stream" });
 });
@@ -71,7 +73,7 @@ app.route("/auth", authRouter);
 app.use("/*", authMiddleware());
 app.route("/sync", syncRouter);
 
-app.use("/messages/*", authMiddleware());
+// 注：上方 app.use("/*", authMiddleware()) 已覆盖 /messages/*，不再重复挂载二次鉴权
 app.route("/messages", messagingRouter);
 
 // （/health 与 /auth/wiki-verify 已上移到 authMiddleware 之前；/auth/wiki-cookie 删除——把 GitHub token 放进 URL 与 cookie，且没有任何读者。）
@@ -128,13 +130,12 @@ async function handleWsConnection(ws: any, req: any) {
 
   const cleanup = registerWs(user.githubId, personId, ws);
 
-  const pending = stmt.pullMessages.all(user.githubId, personId) as any[];
+  const pending = pullAndMarkDelivered(user.githubId, personId);
   for (const r of pending) {
     ws.send(JSON.stringify({
       id: r.id, fromPerson: r.from_person, fromDevice: r.from_device,
       type: r.type, payload: JSON.parse(r.payload), ts: r.created_at,
     }));
-    stmt.markDelivered.run(r.id);
   }
 
   ws.on("message", (raw) => {
@@ -147,13 +148,13 @@ async function handleWsConnection(ws: any, req: any) {
           ...msg,
           ts: new Date().toISOString(),
         };
-        // 与 messaging.ts 一致：总是先落库，WS 推送只做即时通知（假活/离线靠 /messages/pending 拉取兜底）
-        stmt.pushMessage.run(
+        // 与 messaging.ts 一致：总是先落库，WS 推送带 DB id 做即时通知（client 按 id 去重，假活/离线靠 /messages/pending 兜底）
+        const ins = stmt.pushMessage.run(
           user.githubId, personId!, deviceId!, msg.to,
           msg.type || "text", JSON.stringify(msg.payload),
         );
-        const delivered = routeMessage(user.githubId, msg.to, full);
-        ws.send(JSON.stringify({ ack: true, delivered }));
+        const delivered = routeMessage(user.githubId, msg.to, { ...full, id: Number(ins.lastInsertRowid) });
+        ws.send(JSON.stringify({ ack: true, id: Number(ins.lastInsertRowid), delivered }));
       }
     } catch (e) { console.error("[god.backend.services/server.ts] " + ((e as any)?.message || e)); }
   });

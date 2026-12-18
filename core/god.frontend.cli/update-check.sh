@@ -25,23 +25,19 @@ CHANNEL=$(node -e "try{console.log(JSON.parse(require('fs').readFileSync('$VER_J
 # minutely 通道不检查远端（dev 自动构建）
 [ "$CHANNEL" = "minutely" ] && exit 0
 
-# 查远端版本——优先读本地已拉取的 update 目录（genshin update 拉过就有），fallback GitHub API
+# 查远端版本——优先查 GitHub 远端最新 package.json，网络失败再回退本地 update 缓存目录
 AVAILABLE=""
 if [ "$CHANNEL" = "prerelease" ] || [ "$CHANNEL" = "beta" ]; then
-  UP="$HOME/.local/lib/teyvat/update-prerelease"
-  if [ -f "$UP/package.json" ]; then
-    AVAILABLE=$(node -e "console.log(require('$UP/package.json').version||'')" 2>/dev/null || true)
-  fi
+  AVAILABLE=$(curl -sL --max-time 5 "https://raw.githubusercontent.com/ApolloZhangOnGithub/teyvat-prerelease/main/package.json" 2>/dev/null | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{console.log(JSON.parse(d).version||'')}catch{}})" 2>/dev/null || true)
   if [ -z "$AVAILABLE" ]; then
-    AVAILABLE=$(curl -sL --max-time 5 "https://raw.githubusercontent.com/ApolloZhangOnGithub/teyvat-prerelease/main/package.json" 2>/dev/null | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{console.log(JSON.parse(d).version)}catch{}})" 2>/dev/null || true)
+    UP="$HOME/.local/lib/teyvat/update-prerelease"
+    [ -f "$UP/package.json" ] && AVAILABLE=$(node -e "console.log(require('$UP/package.json').version||'')" 2>/dev/null || true)
   fi
 elif [ "$CHANNEL" = "release" ]; then
-  UP="$HOME/.local/lib/teyvat/update-release"
-  if [ -f "$UP/package.json" ]; then
-    AVAILABLE=$(node -e "console.log(require('$UP/package.json').version||'')" 2>/dev/null || true)
-  fi
+  AVAILABLE=$(curl -sL --max-time 5 "https://raw.githubusercontent.com/ApolloZhangOnGithub/teyvat-release/main/package.json" 2>/dev/null | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{console.log(JSON.parse(d).version||'')}catch{}})" 2>/dev/null || true)
   if [ -z "$AVAILABLE" ]; then
-    AVAILABLE=$(curl -sL --max-time 5 "https://raw.githubusercontent.com/ApolloZhangOnGithub/teyvat-release/main/package.json" 2>/dev/null | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{console.log(JSON.parse(d).version)}catch{}})" 2>/dev/null || true)
+    UP="$HOME/.local/lib/teyvat/update-release"
+    [ -f "$UP/package.json" ] && AVAILABLE=$(node -e "console.log(require('$UP/package.json').version||'')" 2>/dev/null || true)
   fi
 fi
 

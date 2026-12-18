@@ -477,5 +477,13 @@ export class StatusBar {
   dispose() {
     if (this._timer) { clearInterval(this._timer); this._timer = null; }
     if (this._sparkleTimer) { clearInterval(this._sparkleTimer); this._sparkleTimer = null; }
+    if (globalThis.__restTimers instanceof Map) {
+      for (const [, id] of globalThis.__restTimers) clearInterval(id);
+      globalThis.__restTimers.clear();
+    }
+    if (globalThis.__hbTimers instanceof Map) {
+      for (const [, id] of globalThis.__hbTimers) clearInterval(id);
+      globalThis.__hbTimers.clear();
+    }
   }
 }

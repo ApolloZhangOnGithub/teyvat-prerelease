@@ -123,16 +123,27 @@ async function guardedSearch(kw: string): Promise<string> {
 let _browserPort = 0;
 function getBrowserPort(): number {
   if (_browserPort) return _browserPort;
-  try { _browserPort = Number(fs.readFileSync(os.homedir()+"/.teyvat/browser-service.port","utf8").trim()) || 19222; } catch (e) { console.error("[universe.infotech/local.mobile/apps/bilibili/bilibili.ts] " + ((e as any)?.message || e)); _browserPort = 19222; }
+  const ph = process.env.PAIMON_HOME || (os.homedir() + "/.teyvat");
+  try { _browserPort = Number(fs.readFileSync(ph + "/browser-service.port", "utf8").trim()) || 19222; } catch (e) { if ((e as any)?.code !== "ENOENT") console.error("[universe.infotech/local.mobile/apps/bilibili/bilibili.ts] " + ((e as any)?.message || e)); _browserPort = 19222; }
   return _browserPort;
+}
+function getBrowserHeaders(): Record<string, string> {
+  const ph = process.env.PAIMON_HOME || (os.homedir() + "/.teyvat");
+  const h: Record<string, string> = { "Content-Type": "application/json" };
+  try {
+    const tok = fs.readFileSync(ph + "/browser-service.token", "utf8").trim();
+    if (tok) h["Authorization"] = "Bearer " + tok;
+  } catch (e) { if ((e as any)?.code !== "ENOENT") console.error("[universe.infotech/local.mobile/apps/bilibili/bilibili.ts] " + ((e as any)?.message || e)); }
+  return h;
 }
 async function browserSearch(kw: string): Promise<string> {
   const port = getBrowserPort();
+  const headers = getBrowserHeaders();
   const url = `https://search.bilibili.com/all?keyword=${encodeURIComponent(kw)}`;
-  await fetch(`http://127.0.0.1:${port}`, { method:"POST", body:JSON.stringify({action:"open",url,session:"bilisearch"}), signal:AbortSignal.timeout(15000) });
+  await fetch(`http://127.0.0.1:${port}`, { method:"POST", headers, body:JSON.stringify({action:"open",url,session:"bilisearch"}), signal:AbortSignal.timeout(15000) });
   await new Promise(r=>setTimeout(r,3000));
-  await fetch(`http://127.0.0.1:${port}`, { method:"POST", body:JSON.stringify({action:"wait",text:"搜索",timeout:8000,session:"bilisearch"}), signal:AbortSignal.timeout(10000) });
-  const tr = await fetch(`http://127.0.0.1:${port}`, { method:"POST", body:JSON.stringify({action:"text",limit:5000,session:"bilisearch"}), signal:AbortSignal.timeout(5000) });
+  await fetch(`http://127.0.0.1:${port}`, { method:"POST", headers, body:JSON.stringify({action:"wait",text:"搜索",timeout:8000,session:"bilisearch"}), signal:AbortSignal.timeout(10000) });
+  const tr = await fetch(`http://127.0.0.1:${port}`, { method:"POST", headers, body:JSON.stringify({action:"text",limit:5000,session:"bilisearch"}), signal:AbortSignal.timeout(5000) });
   const tj: any = await tr.json();
   return `搜索: ${kw} (浏览器)\n\n${(tj.text||"").slice(0,3000)}`;
 }

@@ -22,15 +22,19 @@ import { runtimeCacheDir, memoryDir, memoryDataDir, logerr, writeFileAtomic, rea
 //   api_ratio（上一轮真实 prompt）为主：那才是接近 API 上限的信号；
 //   ratio（记忆文件估算）决定 amem 帮不帮得上：文件也大 → 叫它 amem；文件不大、是活对话本身撑大的 → amem 归档不了，
 //   提示 amem 的 memory-reboot（只重载记忆）或 full-reboot（完整重启）——别把它锁死在"必须先 amem"里（memory.ts 的 tool_call 门禁同一规则）。
+let _urgentTurnsInEpisode = 0;
 function _urgentContextNote(): string {
   try {
     const pid: string = (globalThis as any).__genshinPersonId || "";
     if (!pid) return "";
     const g = readGrowthLast(pid);
-    if (!g) return "";
+    if (!g) { _urgentTurnsInEpisode = 0; return ""; }
     const api = typeof g.api_ratio === "number" ? g.api_ratio : null;
     // 2026-09-16（用户定稿）：去掉 est——只保留 api（活对话窗口 = 记忆，唯一口径）。
-    if (api === null || api < 95) return "";
+    if (api === null || api < 95) { _urgentTurnsInEpisode = 0; return ""; }
+    // 同一次 >=95% 区间内节流（第 1 轮触发，之后每 5 轮提醒一次），避免每轮无限追加 [URGENT] 把已满窗口越塞越满
+    const turnIdx = _urgentTurnsInEpisode++;
+    if (turnIdx > 0 && turnIdx % 5 !== 0) return "";
     // ISSUE 288（2026-12-18）：95%+ URGENT 提醒改为走 before_agent_start 的尾部 message 注入（不拼进 systemPrompt），
     // 避免动态小数 `${api.toFixed(1)}%` 在窗口最贵区间每轮破坏 KV 前缀缓存。
     return i18n(`[URGENT] context 使用已达 ${api.toFixed(1)}%，距离 API 限制极近。你必须立即执行 amem archive 清理记忆再做其他任何事。不要忽略。`,
@@ -39,7 +43,7 @@ function _urgentContextNote(): string {
 }
 import { sendCustomMessage, messageTriggersTurn } from "#kernel_backbone";
 import { registerMessageRenderers } from "#tui_renderers";
-import { heartState, limits, setUI, hasUserMessage, setHasUserMessage, errorBackoffMs, setErrorBackoffMs, transition, resetLimits, dlog, personId, wakeRestartFile, isWorkerSession, onHeartStateChange } from "./heart-state.ts";
+import { heartState, limits, setUI, hasUserMessage, setHasUserMessage, errorBackoffMs, setErrorBackoffMs, transition, resetLimits, dlog, personId, wakeRestartFile, isWorkerSession, onHeartStateChange, clearActiveHeartTimers } from "./heart-state.ts";
 import { outboxFlush } from "../kernel.backbone/backbone.ts"; // 2026-08-20：outbox 已合并进 backbone.ts（不再单独文件）
 // ── /pause 命令（原 next.ts，整合至本文件）──
 function registerPauseHandler(_pi: ExtensionAPI) {
@@ -87,14 +91,19 @@ export default function (pi: ExtensionAPI) {
   // ISSUE 119 P1（2026-08-18，qwen-3-8-27b-infer-test-01）：outbox——唤醒到 working 时
   // 校验后台推送（wait 窗口被 SDK 吞掉的 continuous-cmd-done 在此重发，at-least-once）。
   // 只在 working 时 flush：resting 期间重发会再次落入投递盲区、白耗 attempts。
-  onHeartStateChange(() => {
+  // /reload 重入时先解绑旧订阅，避免残留绑定旧 pi 的监听者
+  if ((globalThis as any).__genshinHeartOutboxUnsub) {
+    try { (globalThis as any).__genshinHeartOutboxUnsub(); } catch { /* 已解绑 */ }
+  }
+  (globalThis as any).__genshinHeartOutboxUnsub = onHeartStateChange(() => {
     if (heartState() !== "working") return;
     try { outboxFlush(pi); } catch (e: any) { dlog(`outboxFlush failed: ${e?.message ?? e}`); }
   });
 
   // ISSUE 117：heart system prompt 冻结缓存（main 角色首次组装后复用，前缀稳定）
   let _frozenHeartSystemPrompt = "";
-  pi.on("before_agent_start", async (event) => {
+  let _orphanTimer: ReturnType<typeof setTimeout> | null = null;
+  pi.on("before_agent_start", async (event, ctx) => {
     dlog(`before_agent_start: state=${heartState()}`);
     // 2026-08-20 attach 回前台通知：launcher attach 分支写 RuntimeCache/<id>/attached-back 标记，
     // 这里（每回合开始，第一回合标记存在）注入 display-shown 消息（用户已以前台模式进入）+ 清标记
@@ -141,7 +150,7 @@ export default function (pi: ExtensionAPI) {
       }
       let extra = "";
       try {
-        const modelId = (event as any).model?.id || "";
+        const modelId = (ctx as any)?.model?.id || (event as any).model?.id || "";
         if (modelId.toLowerCase().includes("deepseek")) {
           extra = "\n\n" + getPrompt("heart.deepseek");
         }
@@ -408,7 +417,8 @@ export default function (pi: ExtensionAPI) {
     transition({ kind: "working" });
     resetLimits();
     if (getSessionRole() === "main") {
-      setTimeout(async () => {
+      if (_orphanTimer) clearTimeout(_orphanTimer);
+      _orphanTimer = setTimeout(async () => {
         try {
           // 2026-08-20：headless 守护（PAIMON_HEADLESS_DAEMON=1，rpc + setsid 无 TTY）跳过孤儿检测——
           // setsid 脱离终端是 headless 的合法形态，不是孤儿；TUI 模式下无 TTY 才是异常。
@@ -422,6 +432,7 @@ export default function (pi: ExtensionAPI) {
           if (tty === "??") { dlog("orphan: no TTY, shutting down"); ctx.shutdown(); }
         } catch (e) { console.error("[spirit.bio.organs/kernel.heart/heart.ts] " + ((e as any)?.message || e)); }
       }, 60000);
+      if (typeof (_orphanTimer as any)?.unref === "function") (_orphanTimer as any).unref();
     }
 
     let sessionPersonId = ""; // 2026-09-07 改名：消除对 import personId()（L21，heart-state 导出）的遮蔽坏味道
@@ -992,7 +1003,17 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ── session_shutdown ──
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (event: any) => {
+    const _sdReason = String((event as any)?.reason || "");
+    const _isRealExit = !["new", "resume", "fork", "switch"].includes(_sdReason);
+    if (_isRealExit) {
+      if (_orphanTimer) { clearTimeout(_orphanTimer); _orphanTimer = null; }
+      if ((globalThis as any).__genshinHeartbeatInterval) {
+        clearInterval((globalThis as any).__genshinHeartbeatInterval);
+        (globalThis as any).__genshinHeartbeatInterval = null;
+      }
+      clearActiveHeartTimers();
+    }
     // /h detach 导致的 shutdown 不切 paused——headless 子进程会接管，不应留 paused 标记
     if ((globalThis as any).__genshinDetaching) {
       dlog("session_shutdown: detach mode, skip paused transition + clear paused");

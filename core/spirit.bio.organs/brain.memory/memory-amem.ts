@@ -399,7 +399,15 @@ export function registerAmemTool(pi: ExtensionAPI, deps: AmemDeps): void {
 
   // 最近保护区检查：match 结束位置不能落在尾部 RECENT_PROTECT_TOKENS 区域内
   // ── mark state（temp zone）──
-  let _activeMark: { id: string; offset: number; ts: number } | null = null;
+  let _activeMark: { id: string; offset: number; ts: number; anchor?: string } | null = null;
+  let _lastAmTs = 0;
+  let _amSeq = 0;
+  function _nextAmId(): string {
+    const now = Date.now();
+    if (now === _lastAmTs) { _amSeq++; return `am-${now}-${_amSeq}`; }
+    _lastAmTs = now; _amSeq = 0;
+    return `am-${now}`;
+  }
 
   function _inRecentZone(ctx: string, endIndex: number): boolean {
     const tail = ctx.slice(endIndex);
@@ -600,7 +608,8 @@ export function registerAmemTool(pi: ExtensionAPI, deps: AmemDeps): void {
         // ── 检索层：fetch(q="...") 全文搜索归档内容（title/summary/excised）──
         // 想法来源（2026-08-15 冲浪实测）：amem 只会"切出去"不会"翻回来"，
         // 归档是黑箱。加关键词搜索让归档成为真正可回查的"第二层记忆"。
-        if (params.q) {
+        // 注意：带 review=N 时交给下方回顾分支（review 支持 q 作为主题过滤）
+        if (params.q && params.review == null) {
           const q = params.q.toLowerCase();
           const hits: any[] = [];
           for (const e of entries) {
@@ -825,7 +834,7 @@ export function registerAmemTool(pi: ExtensionAPI, deps: AmemDeps): void {
 
         const excised = ctx.slice(m.begin_index, m.end_index);
         const ts = _timeSpan(excised);
-        const amId = `am-${Date.now()}`;
+        const amId = _nextAmId();
         try { fs.mkdirSync(manageDir, { recursive: true }); } catch (e) { console.error("[spirit.bio.organs/brain.memory/memory.ts] " + ((e as any)?.message || e)); }
 
         const blockBase = `[amem ${amId} | ${params.title}]\n${params.summary}\n${params.revision}`;
@@ -933,7 +942,7 @@ export function registerAmemTool(pi: ExtensionAPI, deps: AmemDeps): void {
           if (swept2.length === 0) return _soft(`amem ${actName}: 0 entries to remove in locked range.`);
           const rangeText2 = ctx.slice(rStart, rEnd);
 
-          const amId = `am-${Date.now()}`;
+          const amId = _nextAmId();
           try { fs.mkdirSync(manageDir, { recursive: true }); } catch (e) { console.error("[spirit.bio.organs/brain.memory/memory.ts] " + ((e as any)?.message || e)); }
           const ts = _timeSpan(sweptText2);
           const keptText = kept2.join("\n");
@@ -1161,8 +1170,9 @@ export function registerAmemTool(pi: ExtensionAPI, deps: AmemDeps): void {
         if (_activeMark) return { content: [{ type: "text", text: `ERR: active mark already exists (${_activeMark.id}). Call mark_exit first.` }], details: {}, isError: true };
         const ctx = readFile(contextPath);
         const offset = ctx.length;
+        const anchor = ctx.slice(Math.max(0, offset - 200), offset);
         const markId = `mk-${Date.now()}`;
-        _activeMark = { id: markId, offset, ts: Date.now() };
+        _activeMark = { id: markId, offset, ts: Date.now(), anchor };
         try { fs.writeFileSync(markPath, JSON.stringify(_activeMark)); } catch (e) { logerr("MEM002", e, markPath); } // mark_enter 写持久化失败
         return { content: [{ type: "text", text:
           `amem mark_enter: ${markId}\n` +
@@ -1188,7 +1198,20 @@ export function registerAmemTool(pi: ExtensionAPI, deps: AmemDeps): void {
 
         const ctx = readFile(contextPath);
         const mark = _activeMark;
-        const tempZone = ctx.slice(mark.offset);
+        // 若 mark 期间发生过 manage/archive 导致字符偏移漂移，用尾部锚点重定位并向行边界对齐，避免从 JSONL 行中间截断
+        let cutOffset = Math.min(Math.max(0, mark.offset), ctx.length);
+        if (mark.anchor && mark.anchor.length > 0) {
+          const atExpected = cutOffset >= mark.anchor.length && ctx.slice(cutOffset - mark.anchor.length, cutOffset) === mark.anchor;
+          if (!atExpected) {
+            const found = ctx.lastIndexOf(mark.anchor);
+            if (found >= 0) cutOffset = found + mark.anchor.length;
+          }
+        }
+        if (cutOffset > 0 && cutOffset < ctx.length && ctx[cutOffset - 1] !== "\n") {
+          const nextNl = ctx.indexOf("\n", cutOffset);
+          cutOffset = nextNl >= 0 ? nextNl + 1 : ctx.length;
+        }
+        const tempZone = ctx.slice(cutOffset);
         const tempLen = tempZone.length;
 
         if (tempLen < 100) {
@@ -1197,20 +1220,20 @@ export function registerAmemTool(pi: ExtensionAPI, deps: AmemDeps): void {
           return { content: [{ type: "text", text: "amem mark_exit: temp zone is tiny (<100c), nothing to clean. Mark cleared." }], details: {} };
         }
 
-        const amId = `am-${Date.now()}`;
+        const amId = _nextAmId();
         try { fs.mkdirSync(manageDir, { recursive: true }); } catch (e) { console.error("[spirit.bio.organs/brain.memory/memory.ts] " + ((e as any)?.message || e)); }
         const ts = _timeSpan(tempZone);
 
         const block = `[amem mark ${amId} | ${params.title}]\n${params.summary}\n${params.info}\n`;
         // 2026-09-13（M2）：块尾必须换行——之前没有，下一条 JSONL 直接粘在 info 行后（实测 9760c70f 3 处），那条记录从此不是合法 JSON
-        const newCtx = ctx.slice(0, mark.offset) + block;
+        const newCtx = ctx.slice(0, cutOffset) + block;
 
         const entry = {
           id: amId, action: "mark", title: params.title, summary: params.summary,
           info: params.info, mark_id: mark.id,
           excised: tempZone,
           modified: block, // revert 定位所需的替换后文本（之前缺失 → mark 的 revert 报 0 matches）
-          before: { offset: mark.offset, temp_length: tempLen, context_length: ctx.length },
+          before: { offset: cutOffset, temp_length: tempLen, context_length: ctx.length },
           after: { context_length: newCtx.length },
           time_span: ts, excised_tokens: estimateTokens(tempZone), timestamp: new Date().toISOString(), reverted: false,
         };

@@ -390,9 +390,10 @@ for (let i = 0; i < rows1.length; i++) {
   if (process.stdout.isTTY && agentCount % PAGE_SIZE === 0 && agentCount < list.length) {
     process.stdout.write(D + (zh ? '  -- Enter 继续, q/Esc 退出 --' : '  -- Enter to continue, q/Esc to quit --') + R);
     const buf = Buffer.alloc(64);
-    try { require('fs').readSync(0, buf, 0, 64); } catch (e) { console.error("[god.frontend.cli/list.cjs] " + (e?.message || e)); }
-    const firstByte = buf[0];
-    const input = buf.toString('utf8').trim().toLowerCase();
+    let n = 0;
+    try { n = require('fs').readSync(0, buf, 0, 64, null); } catch (e) { console.error("[god.frontend.cli/list.cjs] " + (e?.message || e)); }
+    const firstByte = n > 0 ? buf[0] : 0;
+    const input = buf.subarray(0, n).toString('utf8').trim().toLowerCase();
     if (firstByte === 0x1b || input === 'q') { process.exit(0); }
     process.stdout.write('\r' + ' '.repeat(50) + '\r');
   }

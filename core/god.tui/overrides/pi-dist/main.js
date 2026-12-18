@@ -5,7 +5,7 @@
  * createAgentSession() options. The SDK does the heavy lifting.
  */
 import { createInterface } from "node:readline";
-import { existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { modelsAreEqual } from "@earendil-works/pi-ai";
@@ -50,7 +50,7 @@ for (const _s of [process.stdout, process.stderr]) {
   _s.on("error", (err) => {
     if (err && (err.code === "EPIPE" || err.code === "EIO" || err.code === "EAGAIN")) return; // 静默：对端已关 / pty 已收 / 管道满，渲染不可达，内核继续跑
     // 2026-09-14：其余错误记日志但不 throw——throw 会变成 uncaughtException 在关机途中杀掉 agent（原意只是"别悄悄吞"）
-    try { require("fs").appendFileSync((process.env.HOME || "") + "/.teyvat/LogData/genshin-catch-errors.log", "[main.js stdio error] " + (err && err.stack || err) + "\n"); } catch (e) { /* 日志写不了就算了 */ }
+    try { appendFileSync((process.env.HOME || "") + "/.teyvat/LogData/genshin-catch-errors.log", "[main.js stdio error] " + (err && err.stack || err) + "\n"); } catch (e) { /* 日志写不了就算了 */ }
   });
 }
 const EXTENSION_LOAD_FAILURE_HINT = 'Hint: Start without extensions using "pi -ne".';

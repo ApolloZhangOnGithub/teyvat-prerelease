@@ -1248,6 +1248,12 @@ function watchInterruptTriggers(pi: ExtensionAPI): void {
       // （champion 02:41 实测：interrupt 消息 injected=false，要手动 inbox 拉）。同 sid 孤儿抢 trigger 已由
       // ISSUE 151②（launcher 启动幂等杀旧实例）解决，此处 pid 校验冗余且有害——一律消费（竞态靠 unlink 原子性）。
       try { unlinkSync(f); } catch (e: any) { if ((e as any)?.code !== "ENOENT") console.error("[spirit.bio.organs/social.communicate/communicate.ts] " + ((e as any)?.message || e)); return; } // 拿所有权失败 → 已由 watch/interval 另一方处理，放弃
+      // 用户显式 paused 或 402 error 熔断态：不强行唤醒/注入，消息保留在 inbox(injected:false) 待恢复后投递
+      const _curHeart = heartState();
+      if (_curHeart === "paused" || _curHeart === "error") {
+        console.error("[social-trigger] deferred while heartState=" + _curHeart + " (messages kept uninjected in inbox)");
+        return;
+      }
       try {
         // 被静音房间的消息由**我自己**粘性判定不注入（trigger 消费是独立注入路径；2026-09-24 tester 实证曾漏过）
         const msgs = splitPending(mySid, readInbox(mySid, 50)).injectable;
@@ -2218,7 +2224,9 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", async (event: any) => {
     const reason = String((event as any)?.reason || "");
     if (["new", "resume", "fork", "reload", "switch"].includes(reason)) return;
-    try { if (_netTickHandle) clearInterval(_netTickHandle); } catch { /* 已清 */ }
+    try { if (_netTickHandle) { clearInterval(_netTickHandle); _netTickHandle = null; } } catch { /* 已清 */ }
+    try { if (_trigWatcher) { _trigWatcher.close(); _trigWatcher = null; } } catch { /* 已关 */ }
+    try { if (_trigTimer) { clearInterval(_trigTimer); _trigTimer = null; } } catch { /* 已清 */ }
     // reportOffline 之前从未被调用（注释说 heart 退出钩子调，实际没有）→ 退出后 server 端最多 5 分钟仍显示在线并向其投递
     try { await Promise.race([reportOffline(), new Promise((r) => setTimeout(r, 3000))]); } catch { /* 网络失败不阻塞退出 */ }
   });

@@ -1,5 +1,5 @@
 // ipod.ts — Self-contained player. Background polling for realtime injection.
-import * as fs from "node:fs"; import * as path from "node:path"; import { execSync, execFileSync } from "child_process"; import { fileURLToPath } from "node:url";
+import * as fs from "node:fs"; import * as path from "node:path"; import { execSync, execFileSync, spawn } from "child_process"; import { fileURLToPath } from "node:url";
 import type { MobileApp } from "../../system.kernel/kernel.ts";
 import { pushNotification } from "../../system.kernel/kernel.ts";
 import { logerr } from "#paths";
@@ -19,7 +19,7 @@ function sv(d:string,s:P){fs.writeFileSync(path.join(d,"ipod.json"),JSON.stringi
 function bar(p:number,d:number,w=26):string{if(d<=0)return"▬".repeat(w);const f=Math.round(Math.min(1,Math.max(0,p/d))*w);return"█".repeat(f)+"▬".repeat(w-f)}
 function bars(ap:number,fp:number,d:number,w=26):string{const a=bar(ap,d,w);const f=bar(fp,d,w);let s="";for(let i=0;i<w;i++)s+=fp>=ap&&i>=Math.round(ap/d*w)&&i<Math.round(fp/d*w)?"▓":a[i];return s}
 function fm(s:number):string{const m=Math.floor(s/60),sec=Math.floor(s%60);return`${m}:${String(sec).padStart(2,"0")}`}
-function render(s:P):string{const L:string[]=[];const ac=s.out.startsWith("");const pa=s.out==="paused"||s.out.includes("paused");const ic=ac?"":pa?"⏸":"■";
+function render(s:P):string{const L:string[]=[];const ac=s.out.startsWith("▶");const pa=s.out==="paused"||s.out.includes("paused");const ic=ac?"▶":pa?"⏸":"■";
 L.push("┌─ 🎵 iPod ──────────────────────────────┐");
 if(s.file){L.push(`│ ${ic} ${path.basename(s.file)}  ${s.bk}`);if(s.dur>0)L.push(`│ ${bars(s.pos,s.fp,s.dur)} ${fm(s.pos)}/${fm(s.dur)}`);L.push(`│ speed:${s.sp}x  chunk:${s.ck}(${(s.ck/16000*1000).toFixed(0)}ms)`)}
 if(s.lines.length)for(const l of s.lines.slice(-2))L.push(`│ ${l.slice(0,44)}`);
@@ -35,8 +35,9 @@ try{fs.writeFileSync(EAR_CTL,"{}")}catch (e) { console.error("[universe.infotech
 try{execSync("kill $(pgrep -f 'ears-recorder.ts --mode file') 2>/dev/null || true",{timeout:3000,stdio:"ignore"})}catch (e) { console.error("[universe.infotech/local.mobile/apps/ipod/ipod.ts] " + ((e as any)?.message || e)); }
 startPoll(d);
 try{const out=d.replace("/MemoryData/","/RuntimeCache/")+"/ear_output.jsonl";try{fs.writeFileSync(out,"")}catch (e) { console.error("[universe.infotech/local.mobile/apps/ipod/ipod.ts] " + ((e as any)?.message || e)); }
-execSync(`${BUN} "${R}" --mode file "${s.file}" "${out}" --backend ${s.bk} --lang en --speed ${s.sp} --chunk ${s.ck||1600} </dev/null >/dev/null 2>&1 &`,{timeout:15000,stdio:"ignore"});
-s.out=` ${path.basename(s.file)}`;try{const r=execFileSync("ffprobe",["-v","quiet","-show_entries","format=duration","-of","csv=p=0",s.file],{timeout:5000,encoding:"utf8"});s.dur=parseFloat(r)||0}catch (e) { console.error("[universe.infotech/local.mobile/apps/ipod/ipod.ts] " + ((e as any)?.message || e)); }}
+const child = spawn(BUN, [R, "--mode", "file", s.file, out, "--backend", s.bk, "--lang", "en", "--speed", String(s.sp), "--chunk", String(s.ck || 1600)], { detached: true, stdio: "ignore" });
+child.unref();
+s.out=`▶ ${path.basename(s.file)}`;try{const r=execFileSync("ffprobe",["-v","quiet","-show_entries","format=duration","-of","csv=p=0",s.file],{timeout:5000,encoding:"utf8"});s.dur=parseFloat(r)||0}catch (e) { console.error("[universe.infotech/local.mobile/apps/ipod/ipod.ts] " + ((e as any)?.message || e)); }}
 catch(e:any){s.out=`err: ${e.message}`}return s}
 function halt(s:P):P{stopPoll();try{fs.writeFileSync(EAR_CTL,JSON.stringify({state:"stop"}))}catch (e) { console.error("[universe.infotech/local.mobile/apps/ipod/ipod.ts] " + ((e as any)?.message || e)); }s.out="halted";return s}
 function ctrl(s:P,act:string,val?:number):P{try{fs.writeFileSync(EAR_CTL,JSON.stringify({state:act,...(val!==undefined?{seconds:val}:{})}))}catch (e) { console.error("[universe.infotech/local.mobile/apps/ipod/ipod.ts] " + ((e as any)?.message || e)); }return s}
@@ -47,7 +48,7 @@ export const app:MobileApp={name:"ipod",icon:"🎵",messageDescription:"播放�
 onOpen(state,d){const s=ld(d);return{screen:render(s),state:{...s}}},
 async onAction(input,state,d){let s={...state}as P;const t=input.trim().toLowerCase();
 if(t==="pause"){ctrl(s,"pause");stopPoll();_paused=true;s.out="paused"}
-else if(t==="play"){if(s.out.startsWith("")){ctrl(s,"pause");stopPoll();_paused=true;s.out="paused"}else if(s.out==="paused"){ctrl(s,"play");startPoll(d);_paused=false;s.out=` ${path.basename(s.file)}`}else{_paused=false;s=start(s,d)}}
+else if(t==="play"){if(s.out.startsWith("▶")){ctrl(s,"pause");stopPoll();_paused=true;s.out="paused"}else if(s.out==="paused"){ctrl(s,"play");startPoll(d);_paused=false;s.out=`▶ ${path.basename(s.file)}`}else{_paused=false;s=start(s,d)}}
 else if(t.startsWith("speed ")){const v=Math.max(.1,Math.min(10,parseFloat(input.slice(6))||1));s.sp=v;ctrl(s,"resume");fs.writeFileSync(EAR_CTL,JSON.stringify({speed:v}));s.out=`${v}x`}
 else if(t.startsWith("chunk ")){const v=Math.max(160,Math.min(160000,parseInt(input.slice(6))||1600));s.ck=v;fs.writeFileSync(EAR_CTL,JSON.stringify({chunk:v}));s.out=`chunk ${v}`}
 else if(t.startsWith("seek ")){const sec=parseFloat(input.slice(5))||0;s.pos=Math.max(0,s.pos+sec);ctrl(s,"seek",s.pos);s.out=`seek ${s.pos}s`}

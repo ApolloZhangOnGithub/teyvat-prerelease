@@ -3,9 +3,10 @@
 // 跑本机 genshin（无参 agent 列表输出）→ POST /auth/device-state → 本地同步日志
 const fs = require("fs");
 const os = require("os");
+const path = require("path");
 const { execFile } = require("child_process");
 const h = os.homedir();
-const PH = process.env.PAIMON_HOME || (PH); // 2026-09-13：走 PAIMON_HOME
+const PH = process.env.PAIMON_HOME || path.join(h, ".teyvat"); // 2026-09-13：走 PAIMON_HOME（修 TDZ）
 
 let b;
 try { b = JSON.parse(fs.readFileSync(PH + "/UserAccount/binding.json", "utf8")); } catch { process.exit(0); /* 未绑定直接退出 */ }

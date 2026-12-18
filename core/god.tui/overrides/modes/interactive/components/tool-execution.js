@@ -175,13 +175,17 @@ const _genshinBuiltinRenderers = {
                 const fileName = filePath ? filePath.split('/').pop() : "";
                 // xattr 编辑链
                 let metaSuffix = "";
-                if (filePath) {
+                if (filePath && process.platform === "darwin") {
                   try {
                     // 2026-09-16（用户：execSync 去掉）——渲染 Read 行时不再同步 execSync(xattr)。
                     // 进程内缓存 + 异步 execFile；数据回来后 refreshUI 重绘（用户要保留 refreshUI）。
                     const { execFile } = require("child_process");
                     const _g = globalThis;
                     _g.__genshinMetaCache = _g.__genshinMetaCache || new Map();
+                    if (_g.__genshinMetaCache.size > 500) {
+                      const _oldest = _g.__genshinMetaCache.keys().next().value;
+                      if (_oldest !== undefined) _g.__genshinMetaCache.delete(_oldest);
+                    }
                     const _cached = _g.__genshinMetaCache.get(filePath);
                     if (_cached !== undefined) {
                       if (_cached) metaSuffix = " " + theme.fg("dim", `[last editor: ${_cached}]`);
@@ -227,15 +231,19 @@ const _genshinBuiltinRenderers = {
             if (globalThis.__genshinToolOutputHide === true) return renderMessage.silent();
             const filePath = _opts?.args?.file_path || _opts?.args?.path || "";
             const fileContent = _opts?.args?.content || "";
-            const fileLines = fileContent.split("\n").filter(l => l.trim());
-            const num = fileLines.length || 1;
+            const rawLines = fileContent.split("\n");
+            const nonEmpty = [];
+            for (let oi = 0; oi < rawLines.length; oi++) {
+                if (rawLines[oi].trim()) nonEmpty.push({ text: rawLines[oi], origIdx: oi });
+            }
+            const num = nonEmpty.length || 1;
             const hlResult = hlLines(fileContent, filePath);
             const writeMaxW = (process.stdout.columns || 80) - DIFF_CONTAINER_INDENT;
             const lnPad = 3;
             const gutterW = lnPad + 2;
             const contentW = Math.max(10, writeMaxW - gutterW);
-            const numbered = fileLines.map((l, i) => {
-                const hl = hlResult ? hlResult[i] || l : l;
+            const numbered = nonEmpty.map((item, i) => {
+                const hl = hlResult ? (hlResult[item.origIdx] ?? item.text) : item.text;
                 let wrapped;
                 try {
                     wrapped = wrapTextWithAnsi(hl, contentW);
@@ -290,15 +298,15 @@ const _genshinBuiltinRenderers = {
                     const p = parseLine(l.slice(1));
                     const ln = p.num || String(++newLn).padStart(4);
                     const hl = hlLines(p.content, filePath);
-                    let content = hl ? hl[0] || p.content : p.content;
-                    // 行内 diff：如果前面有匹配的 - 行，高亮变化部分（双向：- 行也高亮）
+                    const rawAddContent = hl ? hl[0] || p.content : p.content;
+                    let content = rawAddContent;
+                    // 行内 diff：同域比较（均经 hlLines 或均原文），避免高亮串 vs 原文错位及双向二次高亮污染
                     const pairedInfo = rawMinusQueue.shift();
                     if (pairedInfo) {
-                        content = inlineHighlight(content, pairedInfo.content, "add");
-                        // 回溯更新对应 - 行的 entries（加高亮）——用 hlLines 而非 FG_DEFAULT（与绿色行对称）
                         const hlPaired = hlLines(pairedInfo.content, filePath);
                         const pairedBase = hlPaired ? hlPaired[0] || pairedInfo.content : pairedInfo.content;
-                        const delContent = inlineHighlight(pairedBase, content, "del");
+                        content = inlineHighlight(rawAddContent, pairedBase, "add");
+                        const delContent = inlineHighlight(pairedBase, rawAddContent, "del");
                         if (pairedInfo.entryIdx >= 0 && pairedInfo.entryIdx < entries.length) {
                             entries[pairedInfo.entryIdx].lines = buildDiffLines(delContent, pairedInfo.ln, "-", FG_DEL_DECO);
                         }

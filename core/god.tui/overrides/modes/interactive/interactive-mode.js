@@ -2719,65 +2719,68 @@ export class InteractiveMode {
                             }
                         }
                         // Tool calls: begin/end 渲染，delta 只更新数据不重绘（参数未完整时渲染树不变——空转）
-                        else if (evType === "tool_use_begin" || evType === "tool_use_end") {
+                        else if (evType === "tool_use_begin" || evType === "tool_use_end" || evType === "toolcall_start" || evType === "toolcall_end") {
                             this.streamingComponent.updateContent(this.streamingMessage);
                             this.ui.requestRender();
-                        } else if (evType === "tool_use_delta") {
+                        } else if (evType === "tool_use_delta" || evType === "toolcall_delta") {
                             this.streamingComponent.updateContent(this.streamingMessage);
                         }
                     } else if (this.renderMode === "line") {
                         const saved = [];
-                        // ISSUE 077 真根因修复（2026-08-15）：逐行截断只能作用于"正在流式"的块
-                        // （对应 *_delta 事件的块）。此前对每个 message_update 无差别截断——
-                        // thinking_end/text_end 之后块已完整，但末行通常没有结尾换行符，
-                        // 会被误当"未完成行"切掉一整行，一直切到 message_end 才恢复
-                        // （症状即"每次 think 最后丢掉一行，过一会又出现"）。
-                        const evType = event.assistantMessageEvent?.type;
-                        for (const block of this.streamingMessage.content) {
-                            const isBlockStreaming = (block.type === "text" && evType === "text_delta")
-                                || (block.type === "thinking" && evType === "thinking_delta");
-                            if (!isBlockStreaming) {
-                                // thinking 折叠模式：换行替换为空格拼成一行
+                        try {
+                            // ISSUE 077 真根因修复（2026-08-15）：逐行截断只能作用于"正在流式"的块
+                            // （对应 *_delta 事件的块）。此前对每个 message_update 无差别截断——
+                            // thinking_end/text_end 之后块已完整，但末行通常没有结尾换行符，
+                            // 会被误当"未完成行"切掉一整行，一直切到 message_end 才恢复
+                            // （症状即"每次 think 最后丢掉一行，过一会又出现"）。
+                            const evType = event.assistantMessageEvent?.type;
+                            for (const block of this.streamingMessage.content) {
+                                const isBlockStreaming = (block.type === "text" && evType === "text_delta")
+                                    || (block.type === "thinking" && evType === "thinking_delta");
+                                if (!isBlockStreaming) {
+                                    // thinking 折叠模式：换行替换为空格拼成一行
+                                    if (block.type === "thinking" && block.thinking && globalThis.__genshinThinkingFirstLine) {
+                                        if (block.thinking.includes("\n")) {
+                                            saved.push({ block, full: block.thinking });
+                                            block.thinking = block.thinking.replace(/\n+/g, " ").replace(/\s+/g, " ");
+                                        }
+                                    }
+                                    continue;
+                                }
+                                // thinking 折叠模式：streaming 中也拼成一行
                                 if (block.type === "thinking" && block.thinking && globalThis.__genshinThinkingFirstLine) {
                                     if (block.thinking.includes("\n")) {
                                         saved.push({ block, full: block.thinking });
                                         block.thinking = block.thinking.replace(/\n+/g, " ").replace(/\s+/g, " ");
                                     }
                                 }
-                                continue;
-                            }
-                            // thinking 折叠模式：streaming 中也拼成一行
-                            if (block.type === "thinking" && block.thinking && globalThis.__genshinThinkingFirstLine) {
-                                if (block.thinking.includes("\n")) {
-                                    saved.push({ block, full: block.thinking });
-                                    block.thinking = block.thinking.replace(/\n+/g, " ").replace(/\s+/g, " ");
+                                if (block.type === "text" && block.text) {
+                                    const full = block.text;
+                                    const lastNL = full.lastIndexOf('\n');
+                                    if (lastNL >= 0) {
+                                        saved.push({ block, full });
+                                        block.text = full.substring(0, lastNL + 1);
+                                    }
+                                } else if (block.type === "thinking" && block.thinking && !globalThis.__genshinThinkingFirstLine) {
+                                    const full = block.thinking;
+                                    const lastNL = full.lastIndexOf('\n');
+                                    if (lastNL >= 0) {
+                                        saved.push({ block, full });
+                                        block.thinking = full.substring(0, lastNL + 1);
+                                    }
                                 }
                             }
-                            if (block.type === "text" && block.text) {
-                                const full = block.text;
-                                const lastNL = full.lastIndexOf('\n');
-                                if (lastNL >= 0) {
-                                    saved.push({ block, full });
-                                    block.text = full.substring(0, lastNL + 1);
-                                }
-                            } else if (block.type === "thinking" && block.thinking && !globalThis.__genshinThinkingFirstLine) {
-                                const full = block.thinking;
-                                const lastNL = full.lastIndexOf('\n');
-                                if (lastNL >= 0) {
-                                    saved.push({ block, full });
-                                    block.thinking = full.substring(0, lastNL + 1);
-                                }
+                            this.streamingComponent.updateContent(this.streamingMessage);
+                            this.ui.requestRender();
+                            // 与 streaming 分支一致：跟随底部时钉住滚动（ISSUE 077 防御）
+                            if (this._transcriptFollowing) {
+                                try { this.transcriptScrollView.scrollToEnd(); } catch (e) { console.error("[god.tui/overrides/modes/interactive/interactive-mode.js] " + (e?.message || e)); }
                             }
-                        }
-                        this.streamingComponent.updateContent(this.streamingMessage);
-                        this.ui.requestRender();
-                        // 与 streaming 分支一致：跟随底部时钉住滚动（ISSUE 077 防御）
-                        if (this._transcriptFollowing) {
-                            try { this.transcriptScrollView.scrollToEnd(); } catch (e) { console.error("[god.tui/overrides/modes/interactive/interactive-mode.js] " + (e?.message || e)); }
-                        }
-                        for (const s of saved) {
-                            if (s.block.type === "text") s.block.text = s.full;
-                            else s.block.thinking = s.full;
+                        } finally {
+                            for (const s of saved) {
+                                if (s.block.type === "text") s.block.text = s.full;
+                                else s.block.thinking = s.full;
+                            }
                         }
                     } else {
                         this.streamingComponent.updateContent(this.streamingMessage);
@@ -3084,6 +3087,7 @@ export class InteractiveMode {
             }
             catch (e) { console.error("[god.tui/overrides/modes/interactive/interactive-mode.js] " + (e?.message || e)); }
             // 轮询保存（2s；内容变化才写；空则删）
+            if (this._genshinInputDraftTimer) clearInterval(this._genshinInputDraftTimer);
             let last = null;
             const iv = setInterval(() => {
                 try {
@@ -3101,6 +3105,7 @@ export class InteractiveMode {
                 catch (e) { console.error("[god.tui/overrides/modes/interactive/interactive-mode.js] " + (e?.message || e)); }
             }, 2000);
             if (iv?.unref) iv.unref();
+            this._genshinInputDraftTimer = iv;
         }
         catch (e) { console.error("[god.tui/overrides/modes/interactive/interactive-mode.js] " + (e?.message || e)); }
     }
@@ -6006,6 +6011,10 @@ export class InteractiveMode {
         this.clearStatusIndicator();
         this.themeController.disableAutoSync();
         this.clearExtensionTerminalInputListeners();
+        if (this._genshinInputDraftTimer) {
+            clearInterval(this._genshinInputDraftTimer);
+            this._genshinInputDraftTimer = undefined;
+        }
         this.footer.dispose();
         this.footerDataProvider.dispose();
         if (this.unsubscribe) {

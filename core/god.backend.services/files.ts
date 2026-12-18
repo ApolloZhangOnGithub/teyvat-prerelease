@@ -1,7 +1,7 @@
 // god.backend.services/files.ts — 临时文件分享（ISSUE 142 网盘式，2026-09-08 用户定稿）
 // 上传（鉴权）得 {url, password} → 24h 过期 + 自动随机密码 + 单文件 1MB 上限。
 // 路由：POST /auth/files（经 authRouter——自行鉴权）；GET /files/<id>?key=（公开下载——注册在 authMiddleware 前）
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { resolveUser } from "./auth.ts";
@@ -11,7 +11,11 @@ export const SHARE_DIR = process.env.SYNC_SHARE_DIR || "/opt/genshin-sync/share"
 // 2026-09-22（ISSUE 142）：服务端按**硬顶**放行（30MB）——具体每 agent 的上限由客户端的 /a max-upload-size 把关
 // （默认 1MB）。原来是 1MB 硬编码：客户端授权调到 30MB 也没用（服务端先 413）。
 export const MAX_SHARE_BYTES = 30 * 1024 * 1024; // 单文件硬顶 30MB（用户 2026-09-22 定稿）
-mkdirSync(SHARE_DIR, { recursive: true });
+const MAX_SHARE_MB = Math.round(MAX_SHARE_BYTES / (1024 * 1024));
+// 懒创建目录：避免非 root 开发/测试环境 import 时直接对 /opt/genshin-sync/share 抛 EACCES
+function ensureShareDir(): void {
+  if (!existsSync(SHARE_DIR)) mkdirSync(SHARE_DIR, { recursive: true });
+}
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const BASE_URL = process.env.SYNC_PUBLIC_URL || `https://sync.paimon.beer`;
@@ -32,14 +36,15 @@ export async function uploadFile(c: any): Promise<Response> {
   const filename = rawName.replace(/[\\/:*?"<>|]/g, "_").slice(-120); // 2026-09-09：中文文件名支持——client 传 encodeURIComponent，这里 decode 还原
   const cl = parseInt(c.req.header("Content-Length") || "0", 10);
   if (cl > MAX_SHARE_BYTES) {
-    return c.json({ error: `file too large (max ${MAX_SHARE_BYTES} bytes = 1MB)`, maxBytes: MAX_SHARE_BYTES }, 413);
+    return c.json({ error: `file too large (max ${MAX_SHARE_BYTES} bytes = ${MAX_SHARE_MB}MB)`, maxBytes: MAX_SHARE_BYTES }, 413);
   }
   const body = await c.req.arrayBuffer().catch(() => null);
   if (!body || body.byteLength === 0) return c.json({ error: "empty body" }, 400);
-  if (body.byteLength > MAX_SHARE_BYTES) return c.json({ error: "file too large (max 1MB)" }, 413);
+  if (body.byteLength > MAX_SHARE_BYTES) return c.json({ error: `file too large (max ${MAX_SHARE_MB}MB)` }, 413);
 
   const id = randomBytes(12).toString("hex");            // 下载路径 /files/<id>
   const password = randomBytes(9).toString("hex");       // 自动随机密码（18 hex）
+  ensureShareDir();
   writeFileSync(join(SHARE_DIR, id), Buffer.from(body));
   stmt.insertShare.run(id, user.githubId, filename, body.byteLength, sha256(password));
 
@@ -67,8 +72,14 @@ export async function downloadFile(c: any): Promise<Response> {
     try { const { unlinkSync } = await import("node:fs"); if (existsSync(join(SHARE_DIR, id))) unlinkSync(join(SHARE_DIR, id)); } catch { /* 忽略 */ }
     return c.json({ error: "expired" }, 410);
   }
-  // 密码校验（sha256）——2026-09-08：浏览器友好（无 key/错 key 返回 HTML 表单页，API 请求保持 JSON 403）
-  if (!key || sha256(key) !== row.password_hash) {
+  // 密码校验（sha256 + 常量时间比较）——2026-09-08：浏览器友好（无 key/错 key 返回 HTML 表单页，API 请求保持 JSON 403）
+  const hashMatch = (() => {
+    if (!key || typeof row.password_hash !== "string") return false;
+    const a = Buffer.from(sha256(key), "utf8");
+    const b = Buffer.from(row.password_hash, "utf8");
+    return a.length === b.length && timingSafeEqual(a, b);
+  })();
+  if (!hashMatch) {
     const accept = (c.req.header("Accept") || "") + " " + (c.req.header("User-Agent") || "");
     const isBrowser = /text\/html|Mozilla/i.test(accept) && !/curl|fetch|node|genshin/i.test(accept);
     if (isBrowser) {

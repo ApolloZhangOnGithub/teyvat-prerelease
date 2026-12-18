@@ -68,7 +68,13 @@ export default function (pi: ExtensionAPI) {
   pi.on("tool_call", async (event) => {
     const id = (event as any).toolCallId;
     const name = (event as any).toolName;
-    if (id && (name === "write" || name === "edit")) toolStart.set(id, Date.now());
+    if (id && (name === "write" || name === "edit")) {
+      if (toolStart.size > 200) {
+        const oldest = toolStart.keys().next().value;
+        if (oldest !== undefined) toolStart.delete(oldest);
+      }
+      toolStart.set(id, Date.now());
+    }
   });
 
   pi.on("tool_execution_start", async (event) => {
@@ -108,18 +114,22 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ── Trace logger: 全事件时间戳记录到 TraceData/<id>/trace.jsonl ──
-  // 用于分析 prefill 时间、turn 延迟、tool 执行时间等
-  const _traceId = (globalThis as any).__genshinPersonId || process.env.PAIMON_AGENT_ID || "";
+  // 用于分析 prefill 时间、turn 延迟、tool 执行时间等（延迟解析 __genshinPersonId，解决加载期早于 core.ts 赋值的问题）
   let _traceFile = "";
-  if (_traceId) {
-    const dir = _traceJoin(PAIMON, "TraceData", _traceId); // 2026-09-13：走 PAIMON_HOME，不硬编码 ~/.teyvat
+  function _ensureTraceFile(): string {
+    if (_traceFile) return _traceFile;
+    const tid = (globalThis as any).__genshinPersonId || process.env.PAIMON_AGENT_ID || "";
+    if (!tid) return "";
+    const dir = _traceJoin(PAIMON, "TraceData", tid); // 2026-09-13：走 PAIMON_HOME，不硬编码 ~/.teyvat
     try { _traceMkdir(dir, { recursive: true }); } catch (e) { console.error("[spirit.bio.organs/brain.bioclock/bioclock.ts] " + ((e as any)?.message || e)); }
     _traceFile = _traceJoin(dir, "trace.jsonl");
+    return _traceFile;
   }
   function _trace(event: string, data?: any) {
-    if (!_traceFile) return;
+    const tf = _ensureTraceFile();
+    if (!tf) return;
     // 2026-09-13（审计）：原每个事件同步 appendFileSync 且无上限（单 agent 7.6MB / 全机 30 万行）→ 改 nerves 异步写 + 4MB 轮转
-    try { appendAsync(_traceFile, JSON.stringify({ ts: Date.now(), iso: new Date().toISOString(), event, ...data }) + "\n", 4 * 1024 * 1024); } catch (e) { console.error("[spirit.bio.organs/brain.bioclock/bioclock.ts] " + ((e as any)?.message || e)); }
+    try { appendAsync(tf, JSON.stringify({ ts: Date.now(), iso: new Date().toISOString(), event, ...data }) + "\n", 4 * 1024 * 1024); } catch (e) { console.error("[spirit.bio.organs/brain.bioclock/bioclock.ts] " + ((e as any)?.message || e)); }
   }
 
   _trace("session_start");

@@ -165,7 +165,7 @@ export default function (pi: ExtensionAPI) {
         const muteStat = statSync(voiceRc("pi_mouth_speaking"));
         if (Date.now() - muteStat.mtimeMs < 30000) return;
         unlinkSync(voiceRc("pi_mouth_speaking"));
-      } catch (e) { console.error("[spirit.bio.organs/head.ears/ears.ts] " + ((e as any)?.message || e)); }
+      } catch (e) { if ((e as any)?.code !== "ENOENT") console.error("[spirit.bio.organs/head.ears/ears.ts] " + ((e as any)?.message || e)); }
       try {
         const content = await readFile(earFile(), "utf8");
         if (content.length <= offset) return;

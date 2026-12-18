@@ -1,6 +1,6 @@
 // 文档: B.docs/Dev.Common/Wiki/Services(God Level Support).WIKI
 import { Hono } from "hono";
-import { stmt } from "./db.ts";
+import { stmt, pullAndMarkDelivered } from "./db.ts";
 import type { AuthUser } from "./auth.ts";
 
 const wsConnections = new Map<string, Set<any>>();
@@ -89,20 +89,20 @@ messagingRouter.post("/send", async (c) => {
   };
 
   // 2026-09-08（WS 假活丢消息修复——testor 实证：02:52/53 消息没收到直到 interrupt；messages 表 18:57 后全空 = 全走 WS 推送 delivered true 不落库，WS 死连接假活则消息丢失）：
-  // 总是落库（pending）——WS 推送只作即时通知（真活时秒达）；收件人 WS 假活/离线时靠周期拉取（/messages/pending）兜底，client 按 msg id 去重，消息永不丢。
-  stmt.pushMessage.run(
+  // 总是落库（pending）——WS 推送带 DB id 作即时通知（client 按 id 去重）；收件人 WS 假活/离线时靠周期拉取（/messages/pending）兜底，消息永不丢。
+  const ins = stmt.pushMessage.run(
     user.githubId, msg.fromPerson, msg.fromDevice, toPerson,
     msg.type, JSON.stringify(payload),
   );
-  const delivered = routeMessage(user.githubId, toPerson, msg);
-  return c.json({ ok: true, delivered });
+  const msgId = Number(ins.lastInsertRowid);
+  const delivered = routeMessage(user.githubId, toPerson, { ...msg, id: msgId });
+  return c.json({ ok: true, id: msgId, delivered });
 });
 
 messagingRouter.get("/pending/:personId", (c) => {
   const user = c.get("user") as AuthUser;
   const personId = c.req.param("personId");
-  const rows = stmt.pullMessages.all(user.githubId, personId) as any[];
-  for (const r of rows) stmt.markDelivered.run(r.id);
+  const rows = pullAndMarkDelivered(user.githubId, personId);
   return c.json({
     messages: rows.map((r) => ({
       id: r.id, // 2026-09-13：带 id——注释一直说"client 按 msg id 去重"，回包却没有 id

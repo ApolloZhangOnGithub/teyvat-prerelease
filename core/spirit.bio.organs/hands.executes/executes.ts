@@ -237,14 +237,17 @@ function recIdToKey(s: string): number | null {
   return hits.length === 1 ? hits[0] : null;   // 歧义(>1)返回 null,由调用方报候选
 }
 
+const _killedByUserIds = new Set<number>();
+
 export async function killBackgroundTask(id: number): Promise<string> {
   const rc = running.get(id);
   if (!rc) return `@${id}: not found`;
+  rc.killedByUser = true;
+  _killedByUserIds.add(id);
   if (rc.type === "tty" && rc.tmuxSession) {
     await asyncShSafe(`tmux kill-session -t =${rc.tmuxSession} 2>/dev/null`);
   }
   rc.abort.abort();
-  rc.killedByUser = true;
   running.delete(id);
   updateBgCount();
   return `@${id} killed`;
@@ -290,7 +293,7 @@ let _lastBgHash = ""; // @ 缓存:避免相同输出重复占用 context
     parameters: Type.Object({
       command: Type.String({ messageDescription: "Shell command to execute" }),
       title: Type.String({ messageDescription: i18n("REQUIRED. Purpose of this command (why you run it), e.g. '确认权重已下载' - same command can have different intents; title captures the intent. Shows in @ list / /b / cmd-done instead of raw command", "REQUIRED. Purpose of this command (why you run it), e.g. 'verify weights downloaded' - same command can have different intents; title captures the intent. Shows in @ list / /b / cmd-done instead of raw command") }),
-      streamingRender: Type.Optional(Type.Boolean({ messageDescription: "@ABANDONED（2026-09-24 废弃：慢命令转后台后 _onUpdate 失效、快命令无机会流式，从未真正生效）。原 stream 参数——流式渲染慢命令后台输出" })),
+      streamingRender: Type.Optional(Type.Boolean({ messageDescription: "Deprecated" })),
       terminal: Type.Optional(Type.Boolean({ messageDescription: "Run in tmux TTY (for progress bars, interactive commands, long training)" })),
       name: Type.Optional(Type.String({ messageDescription: "Display label for a terminal task (e.g. train); manage it with action:'show'/'kill' + id" })),
       cwd: Type.Optional(Type.String({ messageDescription: "Working directory for this command (all modes; avoids hand-writing cd prefixes - explicit per-call, no state kept)" })),
@@ -765,7 +768,8 @@ let _lastBgHash = ""; // @ 缓存:避免相同输出重复占用 context
           return `[${role}] ${text.slice(0, 100)}`;
         }).filter(Boolean).join("\n");
       } catch (e) { console.error("[spirit.bio.organs/hands.executes/executes.ts] " + ((e as any)?.message || e)); }
-      running.set(id, { command: cmd, abort: ac, startTime, killedByUser: false, context, accum: "", type: "bg", recId: shortRecId(cmd), title: (params as any).title || "" });
+      const runRecId = shortRecId(cmd);
+      running.set(id, { command: cmd, abort: ac, startTime, killedByUser: false, context, accum: "", type: "bg", recId: runRecId, title: (params as any).title || "" });
       updateBgCount();
 
       // ISSUE 081: bg 任务超时保护(默认 30 分钟,execute 参数可覆盖)
@@ -778,6 +782,7 @@ let _lastBgHash = ""; // @ 缓存:避免相同输出重复占用 context
           try { outboxSend(pi, "continuous-cmd-done", i18n(`超时 (${Math.round(bgTimeoutMs / 60000)}min):\n$ ${cmd}\n(自动终止)`, `Timeout (${Math.round(bgTimeoutMs / 60000)}min):\n$ ${cmd}\n(auto-killed)`), { title: entry.title, status: "timeout", recId: entry.recId, elapsedSec: Math.round(bgTimeoutMs / 1000), endTs: Date.now(), cmd, output: "" }, { deliverAs: "interrupt" }); } catch (e) { console.error("[executes.ts] bg timeout notify: " + ((e as any)?.message || e)); }
         }
       }, bgTimeoutMs);
+      if (typeof (bgTimer as any)?.unref === "function") (bgTimer as any).unref();
 
       // 后台/流式:复用 execPromise(race 超时后它仍在运行)。
       // 历史:issue 072 - race 超时后曾 spawn 第二个进程重跑同一命令,
@@ -833,17 +838,20 @@ let _lastBgHash = ""; // @ 缓存:避免相同输出重复占用 context
         } catch (err: any) {
           clearTimeout(bgTimer);
           const elapsed = Math.round((Date.now() - bgStart) / 1000);
-          // 失败也落盘记录
-          const recId = shortRecId(cmd);
           const entry = running.get(id);
+          const recId = entry?.recId || runRecId;
+          const wasUserKilled = _killedByUserIds.has(id) || !!entry?.killedByUser || !!(entry as any)?.timedOut;
           const recFile = recordExecute({
             id: recId, command: cmd, cwd: (params as any).cwd || "", title: entry?.title,
             start_time: bgStart, end_time: Date.now(), exit_code: -1,
             stdout: accum, stderr: err?.message ?? String(err),
           });
           const recInfo = recFile ? `\n[id: ${recId}]` : "";
-          try { outboxSend(pi, "continuous-cmd-done", `Command failed (${elapsed}s):\n$ ${cmd}\n${err?.message ?? err}${recInfo}`, { title: entry?.title, status: "failed", recId, exitCode: -1, elapsedSec: elapsed, endTs: Date.now(), cmd, output: String(err?.message ?? err) }, { deliverAs: "interrupt" }); } catch (e) { console.error("[spirit.bio.organs/hands.executes/executes.ts] " + ((e as any)?.message || e)); }
+          if (!wasUserKilled) {
+            try { outboxSend(pi, "continuous-cmd-done", `Command failed (${elapsed}s):\n$ ${cmd}\n${err?.message ?? err}${recInfo}`, { title: entry?.title, status: "failed", recId, exitCode: -1, elapsedSec: elapsed, endTs: Date.now(), cmd, output: String(err?.message ?? err) }, { deliverAs: "interrupt" }); } catch (e) { console.error("[spirit.bio.organs/hands.executes/executes.ts] " + ((e as any)?.message || e)); }
+          }
         } finally {
+          _killedByUserIds.delete(id);
           running.delete(id);
           updateBgCount();
         }
@@ -854,7 +862,7 @@ let _lastBgHash = ""; // @ 缓存:避免相同输出重复占用 context
         details: {
           renderText: `Running in background (${running.size} running).`,
           execId: `#${id}`,
-          recId: shortRecId(cmd),
+          recId: runRecId,
           title: (params as any).title || "",
           createdInfo: { created: 1, ts: Date.now(), total: running.size, elapsed: Math.max(1, Math.round((Date.now() - startTime) / 1000)) },
         },
@@ -862,8 +870,10 @@ let _lastBgHash = ""; // @ 缓存:避免相同输出重复占用 context
     },
   });
 
-  // ── shutdown: 清理 tmux 会话 ──
-  pi.on("session_shutdown", async () => {
+  // ── shutdown: 清理 tmux 会话（/reload、/h detach 或会话切换时不杀，保持后台任务存活）──
+  pi.on("session_shutdown", async (event: any) => {
+    const reason = String((event as any)?.reason || "");
+    if ((globalThis as any).__genshinDetaching || ["reload", "new", "resume", "fork", "switch"].includes(reason)) return;
     const scope = TMUX_PFX();
     try {
       const sessions = (await asyncShSafe(`tmux ls 2>/dev/null`)).split("\n").filter((l) => l.startsWith(scope));
@@ -919,27 +929,34 @@ function registerTmuxRestore(pi: ExtensionAPI): void {
             while (running.has(id)) {
               await new Promise((r) => setTimeout(r, 2000));
               if (!running.has(id)) break;
-              if (!(await tmuxHas(n))) {
-                // 会话关闭(完成或被杀--doneMarker 没抓到说明被杀)
+              const alive = await tmuxHas(n);
+              if (alive) {
+                // tmux 包装脚本末尾 exec bash -i 不会自行退出，必须在存活时轮询 doneMarker
                 const pane = await asyncShSafe(`tmux capture-pane -pt =${n} -S -200 2>/dev/null`);
-                running.delete(id); updateBgCount();
-                try {
-                  const doneIdx = pane.lastIndexOf(doneMarker);
-                  if (doneIdx >= 0) {
-                    const rest = pane.slice(doneIdx + doneMarker.length);
-                    const code = (rest.match(/^\d+/) || ["0"])[0];
-                    const elapsed = Math.round((Date.now() - startTime) / 1000);
+                const doneIdx = pane.lastIndexOf(doneMarker);
+                if (doneIdx >= 0) {
+                  const rest = pane.slice(doneIdx + doneMarker.length);
+                  const code = (rest.match(/^\d+/) || ["0"])[0];
+                  const elapsed = Math.round((Date.now() - startTime) / 1000);
+                  await asyncShSafe(`tmux kill-session -t =${n} 2>/dev/null`);
+                  running.delete(id); updateBgCount();
+                  try {
                     recordExecute({ id: recId, command: cmdDisp, cwd: "", title: cmdDisp, start_time: startTime, end_time: Date.now(), exit_code: parseInt(code) || 0, stdout: pane, stderr: "", truncated: pane.length > 20000 });
                     const outPart = doneIdx > 0 ? pane.slice(0, doneIdx) : pane;
                     const tail = outPart.split("\n").filter((l: string) => l.trim() && !l.trim().startsWith("$ ")).slice(-25).join("\n");
                     outboxSend(pi, "continuous-cmd-done", i18n(`Terminal 完成 (${elapsed}s, exit ${code}):\n$ ${cmdDisp}\n${tail || "(no output)"}\n[id: ${recId}]`, `Terminal done (${elapsed}s, exit ${code}):\n$ ${cmdDisp}\n${tail || "(no output)"}\n[id: ${recId}]`), { title: cmdDisp, status: "done", recId, exitCode: parseInt(code) || 0, elapsedSec: elapsed, endTs: Date.now(), cmd: cmdDisp, output: tail || "(no output)", terminal: true }, { deliverAs: "interrupt" });
-                  } else {
-                    const termElapsed = Math.max(1, Math.round((Date.now() - startTime) / 1000));
-                    outboxSend(pi, "continuous-cmd-done", i18n(`Terminal 已终止 (${termElapsed}s) - tmux 会话 ${n} 关闭(重启前任务,无 doneMarker)`, `Terminal terminated - tmux session ${n} closed (pre-restart task, no done marker)`), { title: cmdDisp, status: "terminated", recId, elapsedSec: termElapsed, endTs: Date.now(), cmd: cmdDisp, output: "" }, { deliverAs: "interrupt" });
-                  }
-                } catch (e) { console.error("[spirit.bio.organs/hands.executes/executes.ts] " + ((e as any)?.message || e)); }
-                break;
+                  } catch (e) { console.error("[spirit.bio.organs/hands.executes/executes.ts] " + ((e as any)?.message || e)); }
+                  break;
+                }
+                continue;
               }
+              // 会话已关闭（外部被杀）
+              running.delete(id); updateBgCount();
+              try {
+                const termElapsed = Math.max(1, Math.round((Date.now() - startTime) / 1000));
+                outboxSend(pi, "continuous-cmd-done", i18n(`Terminal 已终止 (${termElapsed}s) - tmux 会话 ${n} 关闭(重启前任务,无 doneMarker)`, `Terminal terminated - tmux session ${n} closed (pre-restart task, no done marker)`), { title: cmdDisp, status: "terminated", recId, elapsedSec: termElapsed, endTs: Date.now(), cmd: cmdDisp, output: "" }, { deliverAs: "interrupt" });
+              } catch (e) { console.error("[spirit.bio.organs/hands.executes/executes.ts] " + ((e as any)?.message || e)); }
+              break;
             }
           } catch (e) { console.error("[spirit.bio.organs/hands.executes/executes.ts] " + ((e as any)?.message || e)); running.delete(id); updateBgCount(); }
         })();
