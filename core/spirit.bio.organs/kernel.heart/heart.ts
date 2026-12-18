@@ -206,9 +206,14 @@ export default function (pi: ExtensionAPI) {
       (globalThis as any).__genshinWaitInterruptedNotice = null;
       const reasonLabel: Record<string, string> = { esc: "ESC", user: "user message", command: "/pause" };
       try {
+        // 2026-12-18（ISSUE 286）：09-25 默认 deliverAs 改 interrupt 后，本消息不再走 feedAs:nextTurn →
+        // emitInput 时用户消息的回合正要开跑 → interrupt 的 batch flush 被 _isAgentRunActive 挡到本回合结束，
+        // 打断通知晚到并单独出现。此处显式指回 nextTurn（随本条用户消息同一请求送达——设计语义）。
         sendCustomMessage(pi, "wait-interrupted",
           i18n(`[wait ${pendingNotice.secs}s 被打断 (${reasonLabel[pendingNotice.reason] || pendingNotice.reason})]`,
-               `[wait ${pendingNotice.secs}s interrupted (${reasonLabel[pendingNotice.reason] || pendingNotice.reason})]`));
+               `[wait ${pendingNotice.secs}s interrupted (${reasonLabel[pendingNotice.reason] || pendingNotice.reason})]`),
+          undefined,
+          { deliverAs: "nextTurn" });
       } catch (e: any) {
         dlog(`wait-interrupted notice failed: ${e?.message ?? e}`);
       }
