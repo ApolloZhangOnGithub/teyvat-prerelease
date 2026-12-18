@@ -175,7 +175,8 @@ conn.on("connect", () => {
   if (!target) { req("list_sessions"); return; }
   const a = resolveAgent(target);
   sid = a.sid; name = a.name;
-  send({ type: "attach", sid: sid });
+  // 2026-12-18：--create 时直接让 daemon 在 attach 里自动 create（daemon.cjs attach create:true）；不再走 attach_failed 重试
+  send(createFlag ? { type: "attach", sid: sid, create: true, name: name } : { type: "attach", sid: sid });
 });
 conn.on("data", (chunk) => {
   buf += chunk;

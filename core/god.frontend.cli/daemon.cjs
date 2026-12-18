@@ -31,10 +31,30 @@ const LOG_FILE = path.join(LOG_DIR, "daemon.log");
 
 fs.mkdirSync(LOG_DIR, { recursive: true });
 fs.mkdirSync(RTC, { recursive: true });
+const KNOWN_FILE = path.join(RTC, "daemon-sessions.json");
 
 function log(msg) {
   try { fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${msg}\n`); } catch (e) { console.error("daemon log write failed: " + ((e && e.message) || e)); }
 }
+
+// 2026-12-18：session 列表持久化（daemon 重启后仍知道曾建过哪些 session；进程不自动拉起，按需 attach create）
+/** sid -> {sid,name,cwd,createdAt,lastSeenAt} */
+const known = new Map();
+function loadKnown() {
+  try {
+    const j = JSON.parse(fs.readFileSync(KNOWN_FILE, "utf8"));
+    for (const k of (j.sessions || [])) if (k && k.sid) known.set(k.sid, k);
+  } catch (e) { log("known load skipped: " + ((e && e.message) || e)); }
+}
+function saveKnown() {
+  try { fs.writeFileSync(KNOWN_FILE, JSON.stringify({ sessions: [...known.values()] }, null, 0)); } catch (e) { log("known save failed: " + ((e && e.message) || e)); }
+}
+function rememberKnown(sid, name, cwd) {
+  const prev = known.get(sid) || {};
+  known.set(sid, { sid, name: name || prev.name || sid, cwd: cwd || prev.cwd || os.homedir(), createdAt: prev.createdAt || Date.now(), lastSeenAt: Date.now() });
+  saveKnown();
+}
+loadKnown();
 
 /** sid -> { sid, name, cwd, sock, child, childConn, conns:Set<net.Socket>, createdAt, status } */
 const sessions = new Map();
@@ -149,6 +169,7 @@ function createSession(opts) {
 
   const s = { sid, name, cwd, sock, child, childConn: null, conns: new Set(), createdAt: Date.now(), status: "starting" };
   sessions.set(sid, s);
+  rememberKnown(sid, name, cwd);
   log(`session_create ${sid} (${name}) pid=${child.pid}`);
 
   child.on("exit", (code, sig) => {
@@ -194,7 +215,14 @@ async function handleClientMessage(conn, line, st) {
 
   if (type === "attach" || type === "subscribe") {
     const sid = String(msg.sid || "");
-    const s = sessions.get(sid);
+    let s = sessions.get(sid);
+    // 2026-12-18：attach 可直接带 create:true —— session 不在时先 session_create 再 attach（客户端一条命令搞定）
+    if (!s && msg.create) {
+      const k = known.get(sid);
+      const r = await createSession({ sid, name: msg.name || (k && k.name) || undefined, cwd: msg.cwd || (k && k.cwd) || undefined });
+      if (!r.ok) { sendJson(conn, { type: "attach_failed", sid, error: r.error }); return; }
+      s = sessions.get(sid);
+    }
     if (!s) { sendJson(conn, { type: "attach_failed", sid, error: "no such session" }); return; }
     st.sid = sid;
     s.conns.add(conn);
@@ -202,7 +230,11 @@ async function handleClientMessage(conn, line, st) {
     return;
   }
   if (type === "list_sessions") {
-    const data = { sessions: [...sessions.values()].map((s) => ({ sid: s.sid, name: s.name, alive: s.status === "running", createdAt: s.createdAt, cwd: s.cwd })) };
+    const data = {
+      sessions: [...sessions.values()].map((s) => ({ sid: s.sid, name: s.name, alive: s.status === "running", createdAt: s.createdAt, cwd: s.cwd })),
+      // 2026-12-18：持久化记录里「当前没在跑」的 session（daemon 重启后仍可见；attach 带 create:true 可再拉起）
+      known: [...known.values()].filter((k) => !sessions.has(k.sid)).map((k) => ({ sid: k.sid, name: k.name, cwd: k.cwd, createdAt: k.createdAt, lastSeenAt: k.lastSeenAt })),
+    };
     sendJson(conn, { id: msg.id, type: "response", command: "list_sessions", success: true, data });
     return;
   }
