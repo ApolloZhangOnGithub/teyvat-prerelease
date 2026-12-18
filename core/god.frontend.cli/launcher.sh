@@ -1313,35 +1313,20 @@ case "$MODE" in
   *)
     LOCKDIR="$RUNTIME_DIR/main.lock"
     PIDFILE="$RUNTIME_DIR/main.pid"
-    # [2026-12-18] PROPOSAL 043 阶段 3：daemon 优先 —— `genshin <name>` 直接进入（不再需要 attach 命令）
-    #   1) 该 agent 已有 daemon session（alive）→ TUI 客户端
-    #   2) 旧 launcher 实例（TUI / headless）在跑 → 接管：停旧实例 + 清锁 + 清 detached → 走 daemon
-    #   3) 没在跑 → daemon session_create（attach 带 create:true）+ TUI 客户端
+    # [2026-12-18 修订] 用户定稿：不要「接管」（不杀旧实例）—— 要「所有窗口都可以」：
+    #   daemon 有该 agent 的 live session → 任意窗口都能 attach 一个 TUI 客户端（daemon 支持多 conns 广播）。
+    #   没有 live session 且无旧实例在跑 → daemon session_create（attach create:true）+ TUI 客户端。
+    #   旧 launcher 实例在跑（非 daemon，不能多窗口）→ 不杀它，落到下面老路径（提示已在前台运行中）。
     #   特例：PAIMON_HEADLESS_DAEMON=1（/h 转后台的 headless 守护实例）→ 不走这里（保留 headless 路径）
     if [ "${PAIMON_HEADLESS_DAEMON:-}" != "1" ] && [ -S "$PAIMON_HOME/RuntimeCache/daemon.sock" ]; then
       _dq=$(node "$PAIMON_CLI/daemon-query.cjs" "$ID" 2>/dev/null)
       if [ "$_dq" = "alive" ]; then
         exec bash "$_snap" attach "$ID"
       fi
-      # 旧 launcher 实例还在跑？→ 接管（停旧实例）
-      if [ -f "$PIDFILE" ]; then
-        _oldd=$(cat "$PIDFILE" 2>/dev/null)
-        if [ -n "$_oldd" ] && kill -0 "$_oldd" 2>/dev/null; then
-          echo "$(_l "接管 $NAME —— 停止旧实例（PID $_oldd）…" "Taking over $NAME — stopping old instance (PID $_oldd)…")"
-          _opg=$(ps -o pgid= -p "$_oldd" 2>/dev/null | tr -d ' ')
-          if [ -n "$_opg" ]; then kill -TERM -- "-$_opg" 2>/dev/null; fi
-          kill -TERM "$_oldd" 2>/dev/null
-          for _i in $(seq 1 40); do kill -0 "$_oldd" 2>/dev/null || break; sleep 0.1; done
-          if kill -0 "$_oldd" 2>/dev/null; then
-            [ -n "$_opg" ] && kill -KILL -- "-$_opg" 2>/dev/null
-            kill -KILL "$_oldd" 2>/dev/null
-          fi
-          sleep 0.2
-        fi
-        rm -rf "$LOCKDIR" 2>/dev/null
-        rm -f "$PIDFILE" "$RUNTIME_DIR/detached" 2>/dev/null
+      _oldpid=$(cat "$PIDFILE" 2>/dev/null)
+      if [ -z "$_oldpid" ] || ! kill -0 "$_oldpid" 2>/dev/null; then
+        exec bash "$_snap" attach "$ID"
       fi
-      exec bash "$_snap" attach "$ID"
     fi
     # 原子锁：mkdir 在 Unix 上天然原子，避免 check-then-write 竞态
     if ! mkdir "$LOCKDIR" 2>/dev/null; then
