@@ -47,8 +47,9 @@ function readHeartSnapshot() {
     untilLabel: g.__genshinHibernateUntil || "",
     waitLabel: g.__genshinWaitLabel || null,
     waitForUser: g.__genshinWaitForUser === true,
+    waitMonitorTitle: g.__genshinWaitMonitorTitle || "",
     waitSecs: raw?.waitSecs ?? null,
-    sinceTs: raw?.ts || null,
+    sinceTs: raw?.ts || Date.now(),
   };
 }
 
@@ -240,6 +241,8 @@ export function installRpcBridge(pi: ExtensionAPI): void {
   }
   g.__teyvatRpcBridgeHeartUnsub = onHeartStateChange(() => {
     emitHeartState();
+    // heart-hibernate 在 transition() 之后才写 __genshinHibernateUntilTs/untilLabel，下一拍补发确保一致
+    setTimeout(() => { emitHeartState(); }, 20);
   });
 
   // 挂在 pi 事件上推送增量状态补丁（节流去重）

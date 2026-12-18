@@ -292,6 +292,8 @@ class RemoteSession {
     this._messages = [];         // 会话消息缓存
     this._contextUsage = null;   // PROPOSAL 044 Stage B：后端实时 contextUsage
     this._heartState = null;     // PROPOSAL 044 Stage B：后端实时 heart 五态
+    this._hasWorkerHeartEvents = false; // Worker 是否已支持原生 teyvat:heart_state
+    this._pendingToolArgs = new Map();  // 兼容老 Worker：记录进行中的 wait/hibernate 参数
     this._lastSeq = 0;           // PROPOSAL 044 Stage B：最近收到的事件序号
     this._slashCommands = [];    // 后端注册斜杠命令清单
     this._extBindings = null;    // InteractiveMode.bindExtensions 传入的 UI/shutdown 绑定
@@ -469,9 +471,43 @@ class RemoteSession {
         this.agent.state.messages = this._messages;
       }
       if (obj.type === "teyvat:heart_state") {
+        this._hasWorkerHeartEvents = true;
         this._applyHeartState(obj);
       } else if (obj.type === "teyvat:status_patch") {
         this._applyStatusPatch(obj);
+      } else if (!this._hasWorkerHeartEvents) {
+        // 兼容老 Worker（尚未重启至 Stage B）：从工具事件实时推导 resting/hibernated，防状态栏永远卡在 Working...
+        if (obj.type === "tool_execution_start" && obj.toolCallId && (obj.toolName === "wait" || obj.toolName === "hibernate")) {
+          this._pendingToolArgs.set(obj.toolCallId, { toolName: obj.toolName, args: obj.args || {} });
+        } else if (obj.type === "tool_execution_end" && (obj.toolName === "wait" || obj.toolName === "hibernate")) {
+          const meta = obj.toolCallId ? this._pendingToolArgs.get(obj.toolCallId) : null;
+          if (obj.toolCallId) this._pendingToolArgs.delete(obj.toolCallId);
+          if (!obj.isError) {
+            const det = (obj.result && obj.result.details) || {};
+            const args = (meta && meta.args) || {};
+            if (obj.toolName === "wait") {
+              const hs = {
+                type: "teyvat:heart_state",
+                kind: "resting",
+                waitSecs: Number(det.wait || args.seconds || 0) || null,
+                waitForUser: det.waiting === true || args.wait_for_user === true,
+                waitMonitorTitle: String(args.monitor_title || ""),
+                sinceTs: Date.now(),
+              };
+              this._applyHeartState(hs);
+              this._notifyListeners(obj);
+              this._notifyListeners(hs);
+              return;
+            }
+            if (obj.toolName === "hibernate") {
+              const hs = { type: "teyvat:heart_state", kind: "hibernated", sinceTs: Date.now() };
+              this._applyHeartState(hs);
+              this._notifyListeners(obj);
+              this._notifyListeners(hs);
+              return;
+            }
+          }
+        }
       }
       this._notifyListeners(obj);
       return;
@@ -498,23 +534,81 @@ class RemoteSession {
   _applyHeartState(hs) {
     if (!hs || typeof hs !== "object") return;
     this._heartState = hs;
-    globalThis.__genshinHeartState = hs.kind || "working";
-    if (hs.waitLabel !== undefined) globalThis.__genshinWaitLabel = hs.waitLabel;
-    if (hs.waitForUser !== undefined) globalThis.__genshinWaitForUser = !!hs.waitForUser;
-    if (hs.untilTs !== undefined) globalThis.__genshinHibernateUntilTs = hs.untilTs;
-    if (hs.untilLabel !== undefined) globalThis.__genshinHibernateUntil = hs.untilLabel;
+    const kind = hs.kind || "working";
+    globalThis.__genshinHeartState = kind;
+    globalThis.__genshinHeartSinceTs = Number(hs.sinceTs || 0) || Date.now();
+    if (kind === "resting") {
+      globalThis.__genshinWaitSecs = Number(hs.waitSecs || 0) || 0;
+      globalThis.__genshinWaitSinceTs = Number(hs.sinceTs || 0) || Date.now();
+      globalThis.__genshinWaitLabel = hs.waitLabel !== undefined ? hs.waitLabel : null;
+      globalThis.__genshinWaitForUser = hs.waitForUser === true;
+      globalThis.__genshinWaitMonitorTitle = hs.waitMonitorTitle || "";
+    } else {
+      globalThis.__genshinWaitSecs = 0;
+      globalThis.__genshinWaitSinceTs = 0;
+      globalThis.__genshinWaitLabel = null;
+      globalThis.__genshinWaitForUser = false;
+      globalThis.__genshinWaitMonitorTitle = "";
+    }
+    if (kind === "hibernated") {
+      if (hs.untilTs !== undefined) globalThis.__genshinHibernateUntilTs = hs.untilTs;
+      if (hs.untilLabel !== undefined) globalThis.__genshinHibernateUntil = hs.untilLabel;
+    } else {
+      globalThis.__genshinHibernateUntilTs = null;
+      globalThis.__genshinHibernateUntil = null;
+    }
   }
 
-  // 老 Worker（尚无 get_teyvat_snapshot / rpc-bridge）时的只读磁盘态兜底，确保 StateBar 立即显示真实状态
+  // 老 Worker（尚无 get_teyvat_snapshot / rpc-bridge）时的只读磁盘+历史态兜底，确保 StateBar 立即显示真实状态与倒计时
   _readDiskHeartFallback() {
     try {
       const rcDir = path.join(PAIMON_HOME, "RuntimeCache", this._sid);
       const memDir = path.join(PAIMON_HOME, "MemoryData", this._sid);
-      if (fs.existsSync(path.join(rcDir, "main-hibernate"))) return { kind: "hibernated" };
-      if (fs.existsSync(path.join(rcDir, "paused")) || fs.existsSync(path.join(memDir, "paused"))) return { kind: "paused" };
-      if (fs.existsSync(path.join(rcDir, "main-resting"))) return { kind: "resting" };
-    } catch (e) { /* 只读兜底失败回退流式判定 */ }
-    return { kind: this._isAgentRunActive ? "working" : "working" };
+      const readTs = (fp) => {
+        try {
+          const raw = fs.readFileSync(fp, "utf8").trim();
+          const n = Number(raw);
+          return Number.isFinite(n) && n > 1e12 ? n : fs.statSync(fp).mtimeMs;
+        } catch (e) { return Date.now(); }
+      };
+      const hibPath = path.join(rcDir, "main-hibernate");
+      if (fs.existsSync(hibPath)) {
+        let untilTs = null;
+        try {
+          const w = JSON.parse(fs.readFileSync(path.join(rcDir, "wake-at"), "utf8"));
+          if (w && typeof w.until === "number") untilTs = w.until;
+        } catch (e) { /* 无 wake-at */ }
+        return { kind: "hibernated", sinceTs: readTs(hibPath), untilTs };
+      }
+      if (fs.existsSync(path.join(rcDir, "paused")) || fs.existsSync(path.join(memDir, "paused"))) {
+        return { kind: "paused", sinceTs: Date.now() };
+      }
+      const restPath = path.join(rcDir, "main-resting");
+      if (fs.existsSync(restPath)) {
+        const sinceTs = readTs(restPath);
+        // 从最近一条 wait toolCall 恢复 seconds / wait_for_user / monitor_title，对齐独立窗口的 Waiting for user... (x/y)
+        let waitSecs = 0, waitForUser = false, waitMonitorTitle = "";
+        const msgs = this._messages || [];
+        for (let i = msgs.length - 1; i >= 0 && i >= msgs.length - 20; i--) {
+          const m = msgs[i];
+          if (m && m.role === "assistant" && Array.isArray(m.content)) {
+            for (let j = m.content.length - 1; j >= 0; j--) {
+              const b = m.content[j];
+              if (b && b.type === "toolCall" && (b.name === "wait" || b.toolName === "wait")) {
+                const a = b.arguments || b.input || {};
+                waitSecs = Number(a.seconds || 0) || 0;
+                waitForUser = a.wait_for_user === true;
+                waitMonitorTitle = String(a.monitor_title || "");
+                break;
+              }
+            }
+            if (waitSecs > 0) break;
+          }
+        }
+        return { kind: "resting", sinceTs, waitSecs, waitForUser, waitMonitorTitle };
+      }
+    } catch (e) { /* 只读兜底失败回退工作态 */ }
+    return { kind: "working", sinceTs: Date.now() };
   }
 
   _applyStatusPatch(patch) {
@@ -583,7 +677,6 @@ class RemoteSession {
       this._setThinkingLevelLocal(state.thinkingLevel || "off");
       this._isAgentRunActive = !!state.isStreaming;
       this.agent.state.messages = [];
-      this._applyHeartState(this._readDiskHeartFallback());
       this._syncProcessTitle((data && data.name) || process.env.PAIMON_AGENT_NAME, state && state.sessionFile);
     } catch (e) { /* 降级 */ }
 
@@ -592,6 +685,9 @@ class RemoteSession {
       this._messages = (msgData && msgData.messages) || [];
       this.agent.state.messages = this._messages;
     } catch (e) { /* 降级 */ }
+
+    // 必须在拉完 _messages 后执行，才能从最新 wait toolCall 恢复 waitSecs 与 waitForUser
+    this._applyHeartState(this._readDiskHeartFallback());
 
     try {
       const cmdData = await this._request("get_commands");

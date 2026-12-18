@@ -258,7 +258,8 @@ export class StatusBar {
 
     if (status === "working") {
       if (prevStatus !== "working") {
-        this._startTime = Date.now();
+        const since = Number(globalThis.__genshinHeartSinceTs || 0);
+        this._startTime = (since > 0 && since <= Date.now()) ? since : Date.now();
         this._prefillStartTime = Date.now();
       }
       this._isThinking = false;
@@ -268,10 +269,13 @@ export class StatusBar {
       this._spinner(theme.fg("warning", this._sparkle()) + " " + this._shimmerLabel("warning", "Working..."), null);
     } else if (status === "resting") {
       if (prevStatus !== "resting") {
-        this._startTime = Date.now();
+        const since = Number(globalThis.__genshinWaitSinceTs || globalThis.__genshinHeartSinceTs || 0);
+        this._startTime = (since > 0 && since <= Date.now()) ? since : Date.now();
       }
       this._tickFn = null;
-      this._spinner(theme.fg("accent", (globalThis.__genshinSYM?.snow || "*")) + " " + theme.fg("accent", "Waiting..."), null);
+      const waitForUser = globalThis.__genshinWaitForUser === true;
+      const initLbl = waitForUser ? "Waiting for user..." : "Waiting...";
+      this._spinner(theme.fg(def.color, (globalThis.__genshinSYM?.snow || "*")) + " " + theme.fg(def.color, initLbl), null);
       if (!globalThis.__restTimers) globalThis.__restTimers = new Map();
       if (globalThis.__restTimers.has("main")) clearInterval(globalThis.__restTimers.get("main"));
       const rid = setInterval(() => {
@@ -281,7 +285,8 @@ export class StatusBar {
       globalThis.__restTimers.set("main", rid);
       this._restingTick();
     } else if (status === "hibernated") {
-      this._startTime = Date.now();
+      const since = Number(globalThis.__genshinHeartSinceTs || 0);
+      this._startTime = (since > 0 && since <= Date.now()) ? since : Date.now();
       const total = this._sessionAccumulated + (this._segmentStartTime ? Date.now() - this._segmentStartTime : 0);
       if (total > 5000) {
         globalThis.__genshinSessionElapsed = total;
@@ -395,9 +400,23 @@ export class StatusBar {
   }
 
   _restingTick() {
-    const waitLabel = globalThis.__genshinWaitLabel;
+    let waitLabel = globalThis.__genshinWaitLabel;
+    // PROPOSAL 044 Stage B/C：attach 纯前端模式无本地 heart-wait 计时器，按 waitSecs + sinceTs 本地实时推进倒计时
+    if (process.env.PAIMON_ATTACH_SID) {
+      const wSecs = Number(globalThis.__genshinWaitSecs || 0);
+      const wSince = Number(globalThis.__genshinWaitSinceTs || this._startTime || 0);
+      if (wSecs > 0 && wSince > 0) {
+        const elapsed = Math.min(wSecs, Math.max(0, Math.floor((Date.now() - wSince) / 1000)));
+        const fmt = (s) => {
+          if (wSecs >= 3600) { const h = Math.floor(s / 3600); const m = Math.floor((s % 3600) / 60); return m > 0 ? `${h}h ${m}m` : `${h}h`; }
+          if (wSecs >= 60) { const m = Math.floor(s / 60); const sec = s % 60; return m > 0 ? (sec > 0 ? `${m}m ${sec}s` : `${m}m`) : `${sec}s`; }
+          return `${s}s`;
+        };
+        waitLabel = `${fmt(elapsed)}/${fmt(wSecs)}`;
+      }
+    }
     const waitForUser = globalThis.__genshinWaitForUser === true;
-    const def = STATUS_DEFS[this._status] || { color: "accent" };
+    const def = STATUS_DEFS[this._status] || { color: "warning" };
     // wait 倒计时与后台任务拼成一行，前缀/括号与 Working 同构（issue 071 附带）
     const parts = [];
     if (waitLabel) parts.push(waitLabel);
@@ -405,12 +424,14 @@ export class StatusBar {
     if (bgLabel) parts.push(bgLabel);
     const msgLabel = socialPendingLabel();
     if (msgLabel) parts.push(msgLabel);
+    const monTitle = (globalThis.__genshinWaitMonitorTitle || "").trim();
+    const label = waitForUser ? "Waiting for user..." : "Waiting...";
+    const monPart = monTitle ? " " + theme.fg("dim", monTitle) : "";
     if (parts.length > 0) {
-      const monTitle = (globalThis.__genshinWaitMonitorTitle || "").trim();
-      const label = waitForUser ? "Waiting for user..." : "Waiting...";
       const detail = theme.fg(def.color, parts.join(" · "));
-      const monPart = monTitle ? " " + theme.fg("dim", monTitle) : "";
       this._spinner(theme.fg(def.color, (globalThis.__genshinSYM?.snow || "*")) + " " + theme.fg(def.color, label) + " (" + detail + ")" + monPart);
+    } else {
+      this._spinner(theme.fg(def.color, (globalThis.__genshinSYM?.snow || "*")) + " " + theme.fg(def.color, label) + monPart);
     }
   }
 

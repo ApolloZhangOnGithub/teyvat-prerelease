@@ -2590,6 +2590,17 @@ export class InteractiveMode {
                     this._genshinDeliverMs = -1;
                 }
                 this.statusBar.resetTurnTokens(this._getTurnOutputTokens());
+                // PROPOSAL 044：attach 模式下主 Worker 发来 agent_start 必为主意识醒来干活（MC 在独立进程不在本流），清旧 wait/hibernate 并转 working
+                if (process.env.PAIMON_ATTACH_SID) {
+                    globalThis.__genshinHeartState = "working";
+                    globalThis.__genshinHeartSinceTs = Date.now();
+                    globalThis.__genshinWaitSecs = 0;
+                    globalThis.__genshinWaitSinceTs = 0;
+                    globalThis.__genshinWaitLabel = null;
+                    globalThis.__genshinWaitForUser = false;
+                    globalThis.__genshinHibernateUntilTs = null;
+                    globalThis.__genshinHibernateUntil = null;
+                }
                 // hibernated 时不覆盖 statusBar（MC aware 会触发 agent_start，但不应重置 hibernated timer）
                 if (globalThis.__genshinHeartState !== "hibernated") {
                     this.statusBar.transition("working");
@@ -2967,7 +2978,11 @@ export class InteractiveMode {
             // PROPOSAL 044 Stage B：消费后端 Worker 推送的 TEYVAT 领域事件与重启事件
             case "teyvat:heart_state": {
                 if (event.kind && this.statusBar?.transition) {
-                    this.statusBar.transition(event.kind);
+                    if (event.kind === "resting" && this.statusBar.getStatus?.() === "resting") {
+                        this.statusBar._restingTick?.();
+                    } else {
+                        this.statusBar.transition(event.kind);
+                    }
                 }
                 this.footer.invalidate();
                 this.ui.requestRender();
