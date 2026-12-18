@@ -84,10 +84,10 @@ function scrubSecrets(s: string): string {
     .replace(/\b(Bearer[;:\s]+)[A-Za-z0-9._-]{12,}/g, "$1[REDACTED]");
 }
 
-let _memoryRegistered = false;
+let _memoryRegisteredPi: ExtensionAPI | null = null;
 export default function registerMemory(pi: ExtensionAPI) {
-  if (_memoryRegistered) {  return; }
-  _memoryRegistered = true;
+  if (_memoryRegisteredPi === pi) { return; }
+  _memoryRegisteredPi = pi;
   let personDir: string | null = null;
 
   // ── tokenmaxxed session 累积器（ISSUE 107 delta 方案）──
@@ -251,7 +251,13 @@ export default function registerMemory(pi: ExtensionAPI) {
   let _pendingWindowCompact = false; // amem 改 context.md 后置位：下一轮 LLM 调用前重建请求视图（见 _refreshGaugeAfterContextChange）
   // amem 后的活对话裁剪边界（持久）：pi 每次调用都从 session 重建消息数组，一次性裁剪下轮就弹回——
   // 必须固定"amem 那一刻的本 turn 起点"，之后每轮按同一位置重放（边界之前的行已在重建快照里）。
-  let _compactBoundary: { index: number; ts: number | null } | null = null;
+  let _compactBoundary: { index: number; ts: number | null; role: string; customType: string | null } | null = null;
+  const _getMsgTs = (m: any): number | null => {
+    if (typeof m?.timestamp === "number") return m.timestamp;
+    if (typeof m?.ts_start === "number") return m.ts_start;
+    if (typeof m?.time?.created === "number") return m.time.created;
+    return null;
+  };
   let _sessionStartTs = Date.now();
   pi.on("context", async (event) => {
     const msgs: any[] = (event as any).messages || [];
@@ -278,14 +284,23 @@ export default function registerMemory(pi: ExtensionAPI) {
     if (_pendingWindowCompact && _snapshotOverride && snapIdx >= 0) {
       _pendingWindowCompact = false;
       const base = next || msgs;
-      let lastUser = -1;
+      // 同时支持人工回合（role==="user"）与自治回合（role==="custom" 且非 memory-snapshot）作为裁剪边界
+      let lastTurnStart = -1;
       for (let i = base.length - 1; i >= 0; i--) {
-        if (base[i]?.role === "user") { lastUser = i; break; }
+        const m = base[i];
+        if (m?.role === "user" || (m?.role === "custom" && m?.customType !== "memory-snapshot")) {
+          lastTurnStart = i;
+          break;
+        }
       }
-      if (lastUser > 0) {
-        const um: any = base[lastUser];
-        const ts = typeof um?.ts_start === "number" ? um.ts_start : (typeof um?.time?.created === "number" ? um.time.created : null);
-        _compactBoundary = { index: lastUser, ts };
+      if (lastTurnStart > 0) {
+        const um: any = base[lastTurnStart];
+        _compactBoundary = {
+          index: lastTurnStart,
+          ts: _getMsgTs(um),
+          role: String(um?.role || "user"),
+          customType: um?.role === "custom" ? String(um?.customType || "") : null,
+        };
       }
     }
 
@@ -296,13 +311,13 @@ export default function registerMemory(pi: ExtensionAPI) {
       if (_compactBoundary.ts !== null) {
         for (let i = base.length - 1; i >= 0; i--) {
           const m: any = base[i];
-          const mts = typeof m?.ts_start === "number" ? m.ts_start : (typeof m?.time?.created === "number" ? m.time.created : null);
-          if (m?.role === "user" && mts === _compactBoundary.ts) { cut = i; break; }
+          const roleOk = m?.role === _compactBoundary.role && (_compactBoundary.customType === null || m?.customType === _compactBoundary.customType);
+          if (roleOk && _getMsgTs(m) === _compactBoundary.ts) { cut = i; break; }
         }
       }
-      if (cut < 0 && base[_compactBoundary.index]?.role === "user") cut = _compactBoundary.index;
+      if (cut < 0 && base[_compactBoundary.index]?.role === _compactBoundary.role) cut = _compactBoundary.index;
       if (cut > 0) {
-        const head = base.slice(0, cut).filter((m: any) => m?.role === "system" || m?.role === "custom");
+        const head = base.slice(0, cut).filter((m: any) => m?.role === "system" || (m?.role === "custom" && m?.customType === "memory-snapshot"));
         next = [...head, ...base.slice(cut)];
       } else if (cut < 0) {
         _compactBoundary = null; // 边界失效（会话结构变了/重启过）→ 放弃裁剪（宁可不裁，也不误裁）
@@ -809,12 +824,7 @@ export default function registerMemory(pi: ExtensionAPI) {
     // }
     const parts: string[] = [];
     if (dnaIndex) parts.push(dnaIndex);
-    // if (stateDlc) parts.push(stateDlc);
-    // 注入消息类型参考表（从 prompts.json 的 dnA.core.typeRef 读取）
-    const typeRef = getPrompt("core.typeRef");
-    if (typeRef) parts.push(typeRef);
-    // if (cortex) parts.push(`[MEMORY — Cortex (long-term)]\n${cortex}`);
-    // if (workMem) parts.push(`[MEMORY — Work Memory]\n${workMem}`);
+    // core.typeRef 已由 kernel.heart/heart.ts:73 注入 systemPrompt，不再在 memory-snapshot 中重复塞第二份（省 ~673 tokens）
     if (context) parts.push(`[MEMORY — Context]\n${overflowNote ? overflowNote + "\n" : ""}${context}`);
     return parts.join("\n\n");
   }
@@ -868,7 +878,9 @@ export default function registerMemory(pi: ExtensionAPI) {
         } catch (e) { /* 预警失败静默 */ }
       }).catch(() => {});
     }
-    const context = readFile(path.join(personDir, "context.md"));
+    // 仅记录 context.md 字节数：改用 statSync 替代整份 readFileSync（消除每轮同步读 1.8MB 磁盘）
+    let contextBytes = 0;
+    try { contextBytes = fs.statSync(path.join(personDir, "context.md")).size; } catch { /* 首次运行无 context.md 是正常态（NORM 018） */ }
     // const workMem = readFile(path.join(personDir, "work_memory.md"));
     // const cortex = readFile(path.join(personDir, "neocortex.md"));
 
@@ -903,7 +915,7 @@ export default function registerMemory(pi: ExtensionAPI) {
     // 原 est 残留（dna 空读 + estimateTokens 估算 + usageRatio/rawPct）已删——全仓无消费者，growth.jsonl 只写 api 口径。
     const _apiTokNow = _pondSess.prevPrompt ?? 0;
     monitorAppend("growth.jsonl",
-      JSON.stringify({ ts: new Date().toISOString(), bytes: context.length, api_tokens: _apiTokNow, api_ratio: _apiTokNow ? +((_apiTokNow / modelMax) * 100).toFixed(1) : null }) + "\n");
+      JSON.stringify({ ts: new Date().toISOString(), bytes: contextBytes, api_tokens: _apiTokNow, api_ratio: _apiTokNow ? +((_apiTokNow / modelMax) * 100).toFixed(1) : null }) + "\n");
     // 2026-09-12：gauge 唯一写入者是 message_end（API prompt 真值）。
     // before_agent_start 和 _refreshGaugeAfterContextChange 都不写——避免多写入者口径打架导致跳变。
     // 容量提醒——只在达到 URGE(80%) 真危险时发（用户反馈：这条是垃圾，

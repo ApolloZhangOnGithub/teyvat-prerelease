@@ -213,6 +213,9 @@ _dev-minutely: _integrity
 			fi; \
 		fi; \
 	fi; \
+	PAIMON_VER="$$PAIMON_VER" PAIMON_CHANNEL="minutely" bash "$(DEPLOY)/install.sh" || { echo "  install.sh FAILED —— 部署未完成，未 commit/push"; exit 1; }; \
+	node "$(DEPLOY)/check-imports.mjs" || { echo "  import check FAILED — override exports broken，未 commit/push"; exit 1; }; \
+	echo "[$$(date +%H:%M:%S)] install & import check done"; \
 	cp "$$SRC_README" "$$DST_README"; \
 	echo "[$$(date '+%Y-%m-%d %H:%M:%S')] $$PAIMON_VER  [$$committer]  $$msg" >> "$(ROOT)/../Makelogs_Minutely.KEYLOGS"; \
 	echo "  $$detail" >> "$(ROOT)/../Makelogs_Minutely.KEYLOGS"; \
@@ -224,8 +227,6 @@ _dev-minutely: _integrity
 	trash "$$DST_README" 2>/dev/null || true; \
 	if [ "$$PUSH_FAILED" -ne 0 ] && [ "$${ALLOW_PUSH_FAIL:-}" != "1" ]; then exit 1; fi; \
 	echo "[$$(date +%H:%M:%S)] git done"; \
-	PAIMON_VER="$$PAIMON_VER" PAIMON_CHANNEL="minutely" bash "$(DEPLOY)/install.sh" || { echo "  install.sh FAILED —— 部署未完成，别信下面的 install done"; exit 1; }; \
-	node "$(DEPLOY)/check-imports.mjs" || { echo "  import check FAILED — override exports broken"; exit 1; }; \
 	~/.teyvat/auto-backup.sh >/dev/null 2>/dev/null || echo "  auto-backup skipped"; \
 	if [ "$${ARTIFACT:-}" = "1" ]; then \
 	  ARTIFACT_DIR="$(ROOT)/../../teyvat-sides/R.release/build-artifacts"; \

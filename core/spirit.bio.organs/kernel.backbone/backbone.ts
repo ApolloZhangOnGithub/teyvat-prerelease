@@ -408,21 +408,8 @@ export function registerPaimonTool(toolDef: any): void {
           const resultText = result.content.map((c: any) => c.text || "").join("");
           const resTok = estimateTokens(resultText);
           if (resTok > 50) {
-            // 实时 context 总量（读 context.md 估算，与 memory.ts 同款算法）
-            // 2026-09-07：__genshinPersonDir 未设（重启初始化早期窗口）时跳过——优雅降级（不拼 contexted），非错误不刷日志
-            let ctxTok = 0;
-            const _personDir = (global as any).__genshinPersonDir;
-            if (_personDir) {
-              try {
-                const ctxPath = join(_personDir, "context.md");
-                const ctxStr = readFileSync(ctxPath, "utf8");
-                ctxTok = estimateTokens(ctxStr);
-              } catch (e) { console.error("[spirit.bio.organs/kernel.backbone/backbone.ts] " + ((e as any)?.message || e)); }
-            }
+            // 2026-09-16（用户：去掉所有 est、只保留 api 一个口径）：不再同步读 1.8MB context.md 估算 est（此前 ctxPart 已置空但仍在同步读盘并丢弃）
             const fmtTok = (n: number) => n < 1000 ? n + "" : n < 1e6 ? (n / 1000).toFixed(1) + "k" : (n / 1e6).toFixed(1) + "M";
-            // 2026-09-16（用户：去掉所有 est、只保留 api 一个口径）：ctx.md 是记忆文件体量估算（第二个口径），
-            // 用户定稿只留 api（活窗口真实值）。逐行注释不删，ctxPart 置空（下游 ${ctxPart}${apiPart} 只剩 api）。
-            // const ctxPart = ctxTok > 0 ? `, ctx.md ${fmtTok(ctxTok)} est` : "";
             const ctxPart = "";
             let apiPart = "";
             try {
@@ -465,6 +452,11 @@ export function resultContent(result: any): any[] {
 export function messageTriggersTurn(messageType: string): boolean {
   const def = MESSAGE_TYPES[messageType];
   return def ? def.triggerNewTurn === true : true;
+}
+
+export function resetBackbonePi(): void {
+  _pi = null;
+  TOOL_QUEUE.length = 0;
 }
 
 export function flushTools(pi: ExtensionAPI): void {
@@ -516,6 +508,10 @@ export function sendCustomMessage(
   //     调用方/声明都覆盖不了——"是否显示给用户"是 UI 环境的事，不是内核/调用方的事。
   // 投递（deliverAs/triggerTurn）与渲染（display）自此解耦：内核只管消息以什么方式送达 agent。
   const _display = overrides?.isDisplayedInTUI ?? (def.render !== false);
+  const _triggerTurn = overrides?.isTriggerNewTurn ?? def.triggerNewTurn;
+  // 2026-09-25（用户：任何触发型 system 提示都是 interrupt）；但 triggerTurn=false 的纯 UI/错误停机通知
+  // 不得强行设为 interrupt（否则 agent-session 会 30ms 后触发新 LLM turn，引发 402 死循环与轮次自杀）。
+  const _deliverAs = overrides?.deliverAs ?? (_triggerTurn ? "interrupt" : undefined);
   const _sendResult = pi.sendMessage(
     {
       customType: messageType,
@@ -527,11 +523,8 @@ export function sendCustomMessage(
       details,
     },
     {
-      // 2026-09-25（用户：任何 system 提示都是 interrupt）——默认 deliverAs 改 interrupt（不退回 def.feedAs）。
-      // interrupt = 立即打断（同用户输入优先级）；个别类型需 queue 时才在 overrides.deliverAs 显式传。
-      // 文档：SystemMessage(TUI Implement).WIKI、Social(Agent Communication).WIKI；门禁 C.deploy/check-no-queue.cjs（除 social queue 外 queue → make error）
-      deliverAs: (overrides?.deliverAs ?? "interrupt") as any,
-      triggerTurn: overrides?.isTriggerNewTurn ?? def.triggerNewTurn,
+      ...(_deliverAs ? { deliverAs: _deliverAs as any } : {}),
+      triggerTurn: _triggerTurn,
     }
   );
   // PROPOSAL 044 Stage B：同步向附着中的 RPC 客户端发射 teyvat:custom_message 领域事件

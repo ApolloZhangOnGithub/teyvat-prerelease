@@ -862,20 +862,20 @@ fi
 if [ "$MODE" = "mobile" ]; then
   if [ -z "$NAME" ]; then echo "$(_l "用法: genshin m <名字|序号>  (genshin m g = 你自己的手机)" "Usage: genshin m <name|index>  (genshin m g = your own phone)")"; exit 1; fi
   # 数字→active 序号，名字→ID
-  ID=$(node --input-type=commonjs -e "
-    const fs=require('fs'),{execSync}=require('child_process');
-    const list=JSON.parse(fs.readFileSync('$PLIST','utf8')).filter(p=>!p.archived);
+  ID=$(node --input-type=commonjs -e '
+    const fs=require("fs"),{execSync}=require("child_process");
+    const list=JSON.parse(fs.readFileSync(process.argv[1],"utf8")).filter(p=>!p.archived);
     const now=Date.now();
-    let ps='';try{ps=execSync('ps aux',{encoding:'utf8'})}catch{}
-    for(const p of list){p._active=ps.split('\\n').some(l=>l.includes('genshin:')&&l.includes('(main,')&&l.includes(p.id));p._ago=Math.round((now-new Date(p.lastEnded||p.lastSeen).getTime())/60000)}
+    let ps="";try{ps=execSync("ps aux",{encoding:"utf8"})}catch{}
+    for(const p of list){p._active=ps.split("\n").some(l=>l.includes("genshin:")&&l.includes("(main,")&&l.includes(p.id));p._ago=Math.round((now-new Date(p.lastEnded||p.lastSeen).getTime())/60000)}
     list.sort((a,b)=>(b._active?1:0)-(a._active?1:0)||a._ago-b._ago);
     const active=list.filter(p=>p._active);
-    const arg='$NAME';
+    const arg=process.argv[2];
     let p;
-    if(/^[0-9]+\$/.test(arg)){p=active[parseInt(arg)-1];}
+    if(/^[0-9]+$/.test(arg)){p=active[parseInt(arg)-1];}
     else{p=list.find(x=>x.name===arg||x.id===arg);}
-    if(p)console.log(p.id+'::'+p.name);
-  ")
+    if(p)console.log(p.id+"::"+p.name);
+  ' "$PLIST" "$NAME")
   if [ -z "$ID" ]; then echo "$(_l "没找到 $NAME" "Not found: $NAME")"; exit 1; fi
   AGENT_NAME=$(echo "$ID" | cut -d: -f3-)
   ID=$(echo "$ID" | cut -d: -f1)
@@ -886,13 +886,13 @@ fi
 # -- sessions --
 if [ "$MODE" = "sessions" ]; then
   if [ -z "$NAME" ]; then echo "$(_l "用法: genshin -S <名字|ID>" "Usage: genshin -S <name|ID>")"; exit 1; fi
-  ID=$(node --input-type=commonjs -e "
-    const list=JSON.parse(require('fs').readFileSync('$PLIST','utf8')).filter(x=>!x.archived);
-    const arg='$NAME';
-    if(/^[0-9]+\$/.test(arg)) {
+  ID=$(node --input-type=commonjs -e '
+    const list=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).filter(x=>!x.archived);
+    const arg=process.argv[2];
+    if(/^[0-9]+$/.test(arg)) {
       const n=Date.now();
-      let ps=''; try{ps=require('child_process').execSync('ps aux',{encoding:'utf8',timeout:2000})}catch{}
-      list.forEach(x=>{x._active=ps.split('\\n').some(l=>l.includes('genshin:')&&l.includes('(main,')&&l.includes(x.id));x._ago=Math.round((n-new Date(x.lastEnded||x.lastSeen).getTime())/60000)});
+      let ps=""; try{ps=require("child_process").execSync("ps aux",{encoding:"utf8",timeout:2000})}catch{}
+      list.forEach(x=>{x._active=ps.split("\n").some(l=>l.includes("genshin:")&&l.includes("(main,")&&l.includes(x.id));x._ago=Math.round((n-new Date(x.lastEnded||x.lastSeen).getTime())/60000)});
       list.sort((a,b)=>(b._active?1:0)-(a._active?1:0)||a._ago-b._ago);
       // separate active/offline numbering
       let ai=0, oi=0;
@@ -902,9 +902,9 @@ if [ "$MODE" = "sessions" ]; then
         if(x._aid===parseInt(arg)||x._oid===parseInt(arg)) matches.push(x);
       }
       if(matches.length===0) process.exit(1);
-      console.log(matches.map(x=>x.id+'::'+x.name+'::'+(x._active?'active':'offline')).join('||'));
-    } else { const p=list.find(x=>x.name===arg||x.id===arg); if(p)console.log(p.id+'::'+p.name); }
-  ")
+      console.log(matches.map(x=>x.id+"::"+x.name+"::"+(x._active?"active":"offline")).join("||"));
+    } else { const p=list.find(x=>x.name===arg||x.id===arg); if(p)console.log(p.id+"::"+p.name); }
+  ' "$PLIST" "$NAME")
   if [ -z "$ID" ]; then echo "$(_l "没找到 $NAME" "Not found: $NAME")"; exit 1; fi
   IFS='||' read -ra MATCHES <<< "$ID"
   if [ ${#MATCHES[@]} -gt 1 ]; then
@@ -1288,11 +1288,11 @@ if [ -f "$ORDER_FILE" ]; then cp "$ORDER_FILE" "$LAST_ORDER_FILE"; fi
 
 if [ -z "$ENTRY" ]; then
   # 检查重名（含已归档）
-  EXISTING_NAME=$(node --input-type=commonjs -e "
-    const list=JSON.parse(require('fs').readFileSync('$PLIST','utf8'));
-    const p=list.find(x=>x.name==='$NAME');
-    if(p)console.log(p.name+' (#'+p.id+')'+(p.archived?(process.env.PAIMON_LANG==='zh'?' 已归档':' (archived)'):''));
-  ")
+  EXISTING_NAME=$(node --input-type=commonjs -e '
+    const list=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));
+    const p=list.find(x=>x.name===process.argv[2]);
+    if(p)console.log(p.name+" (#"+p.id+")"+(p.archived?(process.env.PAIMON_LANG==="zh"?" 已归档":" (archived)"):""));
+  ' "$PLIST" "$NAME")
   if [ -n "$EXISTING_NAME" ]; then
     echo "$(_l "$EXISTING_NAME 已存在。" "$EXISTING_NAME already exists.")"
     if echo "$EXISTING_NAME" | grep -qE "已归档|archived"; then
@@ -1320,15 +1320,21 @@ if [ -z "$ENTRY" ]; then
   fi
   ID=$(node --input-type=commonjs -e "console.log(require('crypto').randomBytes(4).toString('hex'))")
   mkdir -p "$PAIMON_HOME/SessionData/$ID" "$MEMORY_DIR/$ID" "$PAIMON_HOME/AgentWorkDir/Individual/$ID"
-  node --input-type=commonjs -e "
-    const fs = require('fs');
-    const list = JSON.parse(fs.readFileSync('$PLIST','utf8'));
-    list.push({id:'$ID',name:'$NAME',kind:'coding-agent',deployment:'local',created:new Date().toISOString(),lastSeen:new Date().toISOString(),note:'',model:''});
-    fs.writeFileSync('$PLIST',JSON.stringify(list,null,2));
-    const idDir=require('os').homedir()+'/.teyvat/IdentityData/$ID';
-    require('fs').mkdirSync(idDir,{recursive:true});
-    require('fs').writeFileSync(idDir+'/identity.json',JSON.stringify({id:'$ID',name:'$NAME',kind:'coding-agent',created:new Date().toISOString(),lastSeen:new Date().toISOString(),archived:false,note:'',model:''},null,2));
-  "
+  node --input-type=commonjs -e '
+    const fs = require("fs");
+    const plist = process.argv[1], id = process.argv[2], name = process.argv[3];
+    const list = JSON.parse(fs.readFileSync(plist, "utf8"));
+    const nowIso = new Date().toISOString();
+    list.push({id, name, kind:"coding-agent", deployment:"local", created:nowIso, lastSeen:nowIso, note:"", model:""});
+    const tmp = plist + ".tmp." + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(list, null, 2));
+    fs.renameSync(tmp, plist);
+    const idDir = require("os").homedir() + "/.teyvat/IdentityData/" + id;
+    fs.mkdirSync(idDir, {recursive:true});
+    const idTmp = idDir + "/identity.json.tmp." + process.pid;
+    fs.writeFileSync(idTmp, JSON.stringify({id, name, kind:"coding-agent", created:nowIso, lastSeen:nowIso, archived:false, note:"", model:""}, null, 2));
+    fs.renameSync(idTmp, idDir + "/identity.json");
+  ' "$PLIST" "$ID" "$NAME"
 else
   ID=$(echo "$ENTRY" | node --input-type=commonjs -e "process.stdin.on('data',d=>{console.log(JSON.parse(d).id)})")
   NAME=$(echo "$ENTRY" | node --input-type=commonjs -e "process.stdin.on('data',d=>{console.log(JSON.parse(d).name)})")

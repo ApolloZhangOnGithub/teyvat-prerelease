@@ -387,42 +387,12 @@ STOCK_BACKUP="$(dirname "$IMPL")/$(basename "$DEPLOY")/pi-image-source/v${PIN}"
 # 缺失即报错：没有原版镜像就无法把 dist 复位，后续 overrides 会叠加在上一次的产物上，
 # 表现为「改了源码但行为不变」或残留旧补丁 —— 静默跳过时这种退化极难发现。
 [ -d "$STOCK_BACKUP" ] || err "原版镜像缺失: $STOCK_BACKUP（应随 C.deploy 一起版本控制）"
-if [ -d "$STOCK_BACKUP/pi-coding-agent" ]; then
-  # 2026-09-25（debug-01 修 Linux 安装报错）：rsync 只能创建**单级**目标目录——
-  # $PI_DIST 的父目录（$PI_PKG）在 Linux 首次安装时可能尚不存在 →
-  #   rsync: mkdir ".../pi-coding-agent/dist" failed: No such file or directory (2)
-  #   rsync error: error in file IO (code 11)
-  # 且旧写法无论成败都打 OK（假成功）。现：先建目录（幂等）再 rsync，失败如实报告（不阻断——下方 debug.js 兜底）。
-  mkdir -p "$PI_DIST" 2>/dev/null
-  if rsync -a --delete "$STOCK_BACKUP/pi-coding-agent/" "$PI_DIST/"; then
-    ok "runtime pi-coding-agent dist restored from stock"
-  else
-    warn "pi-coding-agent dist 恢复未完成（不阻断；若后续行为异常请重跑安装）"
-  fi
-  # 2026-09-13（dev-01）：上面这行 --delete 会删掉 teyvat 的补丁 dist/debug.js，
-  # 而 stub 重建原本在脚本后段 → make 的 extension load check（在 install **之前**跑）必然失败
-  # （报 "Cannot find module .../dist/debug.js"）→ install 永不执行 → stub 永不重建（死循环，实测踩到）。
-  # 因此紧跟 rsync 立刻补回（与后段创建逻辑一致）。
-  mkdir -p "$PI_PKG/dist"
-  [ -f "$PI_PKG/dist/debug.js" ] || echo 'export const debug = () => {};' > "$PI_PKG/dist/debug.js"
-else
-  err "原版镜像不完整: $STOCK_BACKUP/pi-coding-agent 不存在"
-fi
-if [ -d "$STOCK_BACKUP/pi-tui" ]; then
-  _PI_TUI_RESTORE="$PI_PKG/node_modules/@earendil-works/pi-tui/dist"
-  [ -d "$_PI_TUI_RESTORE" ] || _PI_TUI_RESTORE="$RUNTIME/node_modules/@earendil-works/pi-tui/dist"
-  if [ -d "$_PI_TUI_RESTORE" ]; then
-    rsync -a --delete "$STOCK_BACKUP/pi-tui/" "$_PI_TUI_RESTORE/"
-    ok "runtime pi-tui dist restored from stock"
-  fi
-fi
-
-# ── 3. runtime overrides ──
+# ── 2b + 3. 原子化 staging 部署（消除 ISSUE 148：不再原地 rsync --delete 制造 5 秒半新半旧窗口）──
 OVERRIDES="$IMPL/god.tui/overrides"
 PI_TUI_DIST="$PI_PKG/node_modules/@earendil-works/pi-tui/dist"
 if [ ! -d "$PI_TUI_DIST" ]; then PI_TUI_DIST="$RUNTIME/node_modules/@earendil-works/pi-tui/dist"; fi
 
-# syntax gate
+# syntax gate（先于任何磁盘替换执行，语法出错绝不碰线上 runtime）
 GATE_BAD=0
 while IFS= read -r -d '' js; do
   node --check "$js" 2>/dev/null || { err "syntax error: ${js##*/}"; GATE_BAD=1; }
@@ -430,64 +400,123 @@ done < <(find "$OVERRIDES" -name "*.js" ! -name "*.bak" -print0 2>/dev/null)
 node --check "$IMPL/god.tui/ui_elements/blocks_nongod.js" 2>/dev/null || { err "syntax error: blocks_nongod.js"; }
 node --check "$IMPL/god.tui/ui_elements/tool-renderers.js" 2>/dev/null || { err "syntax error: tool-renderers.js"; }
 
-# overrides 实体拷贝进 pi dist（cp -f，不是 symlink——symlink 会让 Node 按真实路径解析
-# relative import，从 source 树找依赖，路径就断了）
+STAGE_PI_DIST="${PI_DIST}.staging.$$"
+STAGE_PI_TUI="${PI_TUI_DIST}.staging.$$"
+rm -rf "$STAGE_PI_DIST" "$STAGE_PI_TUI" 2>/dev/null || true
+
+if [ -d "$STOCK_BACKUP/pi-coding-agent" ]; then
+  mkdir -p "$STAGE_PI_DIST"
+  if rsync -a "$STOCK_BACKUP/pi-coding-agent/" "$STAGE_PI_DIST/"; then
+    ok "staged stock pi-coding-agent dist"
+  else
+    rm -rf "$STAGE_PI_DIST" 2>/dev/null || true
+    err "staging pi-coding-agent dist 失败"
+  fi
+  [ -f "$STAGE_PI_DIST/debug.js" ] || echo 'export const debug = () => {};' > "$STAGE_PI_DIST/debug.js"
+else
+  err "原版镜像不完整: $STOCK_BACKUP/pi-coding-agent 不存在"
+fi
+if [ -d "$STOCK_BACKUP/pi-tui" ] && [ -d "$PI_TUI_DIST" ]; then
+  mkdir -p "$STAGE_PI_TUI"
+  if rsync -a "$STOCK_BACKUP/pi-tui/" "$STAGE_PI_TUI/"; then
+    ok "staged stock pi-tui dist"
+  else
+    rm -rf "$STAGE_PI_DIST" "$STAGE_PI_TUI" 2>/dev/null || true
+    err "staging pi-tui dist 失败"
+  fi
+fi
+
+# overrides 实体拷贝进 staging 目录（单文件也走 tmp+mv 原子替换）
 LINK_FAIL=0
 _override() {
-  cp -f "$1" "$2" 2>/dev/null || { echo -e "  ${RED}COPY FAIL${R}  $1 → $2"; LINK_FAIL=1; }
+  local _dst_tmp="$2.tmp.$$"
+  if cp -f "$1" "$_dst_tmp" 2>/dev/null && mv -f "$_dst_tmp" "$2" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$_dst_tmp" 2>/dev/null || true
+  echo -e "  ${RED}COPY FAIL${R}  $1 → $2"
+  LINK_FAIL=1
 }
-_override "$IMPL/god.tui/ui_elements/blocks_nongod.js" "$PI_DIST/modes/interactive/components/blocks_nongod.js"
-_override "$IMPL/god.tui/ui_elements/tool-renderers.js" "$PI_DIST/modes/interactive/components/tool-renderers.js"
-_override "$IMPL/god.tui/ui_elements/env.js" "$PI_DIST/modes/interactive/components/env.js"
-_override "$IMPL/god.tui/overrides/pi-tui/components/custom-message.js" "$PI_DIST/modes/interactive/components/custom-message.js"
+_override "$IMPL/god.tui/ui_elements/blocks_nongod.js" "$STAGE_PI_DIST/modes/interactive/components/blocks_nongod.js"
+_override "$IMPL/god.tui/ui_elements/tool-renderers.js" "$STAGE_PI_DIST/modes/interactive/components/tool-renderers.js"
+_override "$IMPL/god.tui/ui_elements/env.js" "$STAGE_PI_DIST/modes/interactive/components/env.js"
+_override "$IMPL/god.tui/overrides/pi-tui/components/custom-message.js" "$STAGE_PI_DIST/modes/interactive/components/custom-message.js"
 
 # （2026-08-14 移除）tool-execution.js 的 visibleWidth/wrapTextWithAnsi 注入 sed：
 # 源码 overrides 里已自带这两个 import 与 initBlockrender 带参调用，sed 长期 no-op
 
-_override "$IMPL/god.tui/ui_elements/footer.js" "$PI_DIST/modes/interactive/components/footer.js"
+_override "$IMPL/god.tui/ui_elements/footer.js" "$STAGE_PI_DIST/modes/interactive/components/footer.js"
 # spinner.js 覆盖已移除：源文件在 73029b86 (2026-07-28) 随重构删除，无继任者，改用 pi 原生 spinner
-_override "$IMPL/god.tui/ui_elements/statebar.js" "$PI_DIST/modes/interactive/components/statebar.js"
-_override "$IMPL/god.tui/ui_elements/blocks_god.js" "$PI_DIST/modes/interactive/components/blocks_god.js"
+_override "$IMPL/god.tui/ui_elements/statebar.js" "$STAGE_PI_DIST/modes/interactive/components/statebar.js"
+_override "$IMPL/god.tui/ui_elements/blocks_god.js" "$STAGE_PI_DIST/modes/interactive/components/blocks_god.js"
 for f in $(cd "$OVERRIDES/modes" && find . -name '*.js' -o -name '*.json'); do
-  _override "$OVERRIDES/modes/$f" "$PI_DIST/modes/$f"
+  mkdir -p "$(dirname "$STAGE_PI_DIST/modes/$f")"
+  _override "$OVERRIDES/modes/$f" "$STAGE_PI_DIST/modes/$f"
 done
 # pi-dist overrides（之前靠残留活着，现在纳入正式管理——npm update 不会再丢）
 PI_DIST_OVERRIDES="$OVERRIDES/pi-dist"
 if [ -d "$PI_DIST_OVERRIDES" ]; then
   for f in $(cd "$PI_DIST_OVERRIDES" && find . -name '*.js' ! -path './modes/interactive/components/diff.js'); do
-    mkdir -p "$(dirname "$PI_DIST/$f")"
-    _override "$PI_DIST_OVERRIDES/$f" "$PI_DIST/$f"
+    mkdir -p "$(dirname "$STAGE_PI_DIST/$f")"
+    _override "$PI_DIST_OVERRIDES/$f" "$STAGE_PI_DIST/$f"
     # 同时复制到 pi-dist/ 以支持 tool-execution.js 的 ../../../pi-dist/... 引用路径
-    mkdir -p "$(dirname "$PI_DIST/pi-dist/$f")"
-    _override "$PI_DIST_OVERRIDES/$f" "$PI_DIST/pi-dist/$f"
+    mkdir -p "$(dirname "$STAGE_PI_DIST/pi-dist/$f")"
+    _override "$PI_DIST_OVERRIDES/$f" "$STAGE_PI_DIST/pi-dist/$f"
   done
   # diff.js 桥接：仅放 pi-dist/，不能覆盖 dist/ 原始 diff.js
-  mkdir -p "$(dirname "$PI_DIST/pi-dist/modes/interactive/components/diff.js")"
-  _override "$PI_DIST_OVERRIDES/modes/interactive/components/diff.js" "$PI_DIST/pi-dist/modes/interactive/components/diff.js"
+  mkdir -p "$(dirname "$STAGE_PI_DIST/pi-dist/modes/interactive/components/diff.js")"
+  _override "$PI_DIST_OVERRIDES/modes/interactive/components/diff.js" "$STAGE_PI_DIST/pi-dist/modes/interactive/components/diff.js"
 fi
 # core/ overrides（tools、agent-session 等）
 if [ -d "$OVERRIDES/core" ]; then
   for f in $(cd "$OVERRIDES/core" && find . -name '*.js'); do
-    mkdir -p "$(dirname "$PI_DIST/core/$f")"
-    _override "$OVERRIDES/core/$f" "$PI_DIST/core/$f"
+    mkdir -p "$(dirname "$STAGE_PI_DIST/core/$f")"
+    _override "$OVERRIDES/core/$f" "$STAGE_PI_DIST/core/$f"
   done
 fi
 # utils/ overrides（2026-08-18：changelog.js 屏蔽 pi 的 What's New——getChangelogPath 指向不存在路径）
 if [ -d "$OVERRIDES/utils" ]; then
   for f in $(cd "$OVERRIDES/utils" && find . -name '*.js'); do
-    mkdir -p "$(dirname "$PI_DIST/utils/$f")"
-    _override "$OVERRIDES/utils/$f" "$PI_DIST/utils/$f"
+    mkdir -p "$(dirname "$STAGE_PI_DIST/utils/$f")"
+    _override "$OVERRIDES/utils/$f" "$STAGE_PI_DIST/utils/$f"
   done
 fi
-if [ -d "$PI_TUI_DIST" ]; then
-  _override "$IMPL/god.tui/ui_elements/blocks_nongod.js" "$PI_TUI_DIST/blocks_nongod.js"
-  _override "$IMPL/god.tui/ui_elements/env.js" "$PI_TUI_DIST/env.js"
+if [ -d "$STAGE_PI_TUI" ]; then
+  _override "$IMPL/god.tui/ui_elements/blocks_nongod.js" "$STAGE_PI_TUI/blocks_nongod.js"
+  _override "$IMPL/god.tui/ui_elements/env.js" "$STAGE_PI_TUI/env.js"
   for f in $(cd "$OVERRIDES/pi-tui" && find . -name '*.js'); do
-    mkdir -p "$(dirname "$PI_TUI_DIST/$f")"
-    _override "$OVERRIDES/pi-tui/$f" "$PI_TUI_DIST/$f"
+    mkdir -p "$(dirname "$STAGE_PI_TUI/$f")"
+    _override "$OVERRIDES/pi-tui/$f" "$STAGE_PI_TUI/$f"
   done
 fi
-# pi-ai overrides
+# theme overrides
+for f in dark.json light.json; do
+  _override "$OVERRIDES/modes/interactive/theme/$f" "$STAGE_PI_DIST/modes/interactive/theme/$f"
+done
+
+# staging 任一步失败 → 立即清理 staging 并中止，线上 runtime 零污染
+if [ "$LINK_FAIL" = "1" ]; then
+  rm -rf "$STAGE_PI_DIST" "$STAGE_PI_TUI" 2>/dev/null || true
+  err "runtime overrides 部署失败（上面有 COPY FAIL）— 线上保持旧版未动"
+fi
+
+# 毫秒级切换（mv prev → mv stage → rm prev），避免并发启动的 agent 读到未打补丁的原版 dist
+_swap_dir() {
+  local _live="$1" _stage="$2" _prev="${1}.prev.$$"
+  rm -rf "$_prev" 2>/dev/null || true
+  if [ -d "$_live" ]; then
+    mv "$_live" "$_prev" || { rm -rf "$_stage"; err "原子切换失败(移出旧目录): $_live"; }
+  fi
+  if ! mv "$_stage" "$_live"; then
+    [ -d "$_prev" ] && mv "$_prev" "$_live" 2>/dev/null || true
+    err "原子切换失败(移入新目录): $_live"
+  fi
+  rm -rf "$_prev" 2>/dev/null || true
+}
+_swap_dir "$PI_DIST" "$STAGE_PI_DIST"
+[ -d "$STAGE_PI_TUI" ] && _swap_dir "$PI_TUI_DIST" "$STAGE_PI_TUI"
+
+# pi-ai overrides（原子单文件替换）
 AI_APPLIED=0
 for AI_PKG in "$PI_PKG/node_modules/@earendil-works/pi-ai" "$RUNTIME/node_modules/@earendil-works/pi-ai"; do
   AI_VER=$(node -e "try{console.log(require('$AI_PKG/package.json').version)}catch {}" 2>/dev/null)
@@ -503,13 +532,8 @@ for AI_PKG in "$PI_PKG/node_modules/@earendil-works/pi-ai" "$RUNTIME/node_module
   fi
 done
 [ "$AI_APPLIED" = "1" ] || warn "pi-ai overrides not applied (no pi-ai@$PIN found — check alignment / rebase golden)"
-# theme overrides
-for f in dark.json light.json; do
-  _override "$OVERRIDES/modes/interactive/theme/$f" "$PI_DIST/modes/interactive/theme/$f"
-done
 
-# override 拷贝失败 = 线上继续跑旧渲染代码，必须响、必须停（2026-07-17 叠帧事故教训：部署失败不许静默）
-[ "$LINK_FAIL" = "1" ] && err "runtime overrides 部署失败（上面有 COPY FAIL）— 线上会继续跑旧代码" || ok "runtime overrides (copied)"
+[ "$LINK_FAIL" = "1" ] && err "pi-ai overrides 部署失败（上面有 COPY FAIL）" || ok "runtime overrides (atomic staged)"
 
 # ── 4. genshin agent directory ──
 PAIMON_AGENT="$HOME/.teyvat"

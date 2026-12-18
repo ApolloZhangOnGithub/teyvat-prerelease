@@ -893,6 +893,7 @@ export function wrapTextWithAnsi(text, width) {
             if (oldest !== undefined) _wrapCache.delete(oldest);
         }
         _wrapCache.set(key, result);
+        return [...result];
     }
     return result;
 }

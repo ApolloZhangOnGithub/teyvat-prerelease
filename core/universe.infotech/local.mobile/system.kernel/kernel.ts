@@ -538,33 +538,73 @@ async function handleInput(input: string, personDir: string): Promise<string> {
 
 export default function (pi: ExtensionAPI) {
   let personDir: string | null = null;
-  let registered = false;
+  let currentAgentId = "x";
+  let _appsLoaded = false;
+  let _appsLoadingPromise: Promise<void> | null = null;
+
+  // 按需懒加载 Mobile App（遵守 NORM 020：不删任何 App 文件，只在首次使用 mobile 工具时加载，
+  // 且不再带 ?t=Date.now() 破坏 ESM 缓存，消除每个 agent 启动加载 18 个 App 与模块表永久泄漏）
+  const ensureAppsLoaded = async (): Promise<void> => {
+    if (_appsLoaded) return;
+    if (_appsLoadingPromise) return _appsLoadingPromise;
+    _appsLoadingPromise = (async () => {
+      loadAgentApps(currentAgentId);
+      const firstRun = _agentAppList === null;
+      const discoveredDirs: string[] = [];
+      if (existsSync(PROGRAM_FILES_MOBILE)) {
+        for (const appFolder of readdirSync(PROGRAM_FILES_MOBILE)) {
+          if (appFolder.startsWith(".") || appFolder.startsWith("@FUTURE.") || appFolder.startsWith("@removed.")) continue;
+          if (!isAppAllowed(appFolder)) continue;
+          const appDir = path.join(PROGRAM_FILES_MOBILE, appFolder);
+          try {
+            const candidates = readdirSync(appDir).filter((f: string) => f.endsWith(".ts") && !f.includes(".SPEC") && !f.includes(".CHANGELOG") && !f.includes(".test") && !f.includes("test.ts"));
+            for (const file of candidates) {
+              try {
+                const mod = await import(path.join(appDir, file));
+                if (mod.app && mod.app.name && mod.app.onOpen && mod.app.onAction) {
+                  registerApp(mod.app);
+                  discoveredDirs.push(appFolder);
+                  break;
+                }
+              } catch (e) { console.error("[universe.infotech/local.mobile/system.kernel/kernel.ts] " + ((e as any)?.message || e)); /* app import failed */ }
+            }
+          } catch (e) { console.error("[universe.infotech/local.mobile/system.kernel/kernel.ts] " + ((e as any)?.message || e)); /* app dir scan failed */ }
+        }
+      }
+      if (firstRun && discoveredDirs.length > 0) {
+        _agentAppList = discoveredDirs;
+        saveAgentApps();
+      }
+      _appsLoaded = true;
+      saveState();
+    })().finally(() => { _appsLoadingPromise = null; });
+    return _appsLoadingPromise;
+  };
 
   pi.on("session_start", async (_event, ctx) => {
-    // if (registered) return; // 调试：允许重注册，打 jiti 缓存绕过
     const sf = (ctx as any).sessionManager?.getSessionFile?.();
     if (!sf) return;
     personDir = getPersonDir(sf);
     if (!personDir) return;
     const id = personDir.match(/[a-f0-9]+$/)?.[0] || 'x';
+    currentAgentId = id;
     setApiAgent(id);
     _stateFile = path.join(runtimeCacheDir(id), "mobile-state.json");
     loadState();
-    loadAgentApps(id);
 
-    // 游戏联机服务器（幂等，已运行则跳过）
-    if (!sf.includes("metaconsciousnessSessions") && !sf.includes("HippocampusSessions") && !sf.includes("SleepSessions")) {
+    // 五子棋联机服务器默认不随每个 agent 常驻拉起（按需启动，或设置 PAIMON_ENABLE_GOMOKU=1；NORM 020 保留源码不删）
+    if (process.env.PAIMON_ENABLE_GOMOKU === "1" && !sf.includes("metaconsciousnessSessions") && !sf.includes("HippocampusSessions") && !sf.includes("SleepSessions")) {
       startGameServer();
     }
 
-    // 轮询 WeChat 共享文件，收到新消息时 steer 激活 agent
-    // 启动时先跳到当前末尾，避免把历史消息当新通知 flood
+    // 废弃 WeChat 5 秒同步轮询默认关闭（NORM 020 保留代码不删；仅 PAIMON_ENABLE_LEGACY_WECHAT=1 时开启）
+    if (process.env.PAIMON_ENABLE_LEGACY_WECHAT === "1") {
     const MSG_FILE = path.join(homedir(), ".teyvat/AppData/shared/wechat/wechat.jsonl");
     let _lastMsgLine = 0;
     try {
       const existing = readFileSync(MSG_FILE, "utf8");
       _lastMsgLine = existing.trim().split("\n").filter(Boolean).length;
-    } catch (e: any) { if ((e as any)?.code !== "ENOENT") console.error("[universe.infotech/local.mobile/system.kernel/kernel.ts] " + ((e as any)?.message || e)); } // 2026-09-14（alice 实测 ISSUE 258）：文件从未创建（写入端只在有消息时写）是预期态——ENOENT=无消息，静默（此前每 5s 刷 1 条，7 天 11 万条刷屏）；非 ENOENT 真错误仍报
+    } catch (e: any) { if ((e as any)?.code !== "ENOENT") console.error("[universe.infotech/local.mobile/system.kernel/kernel.ts] " + ((e as any)?.message || e)); }
     const pollMsgs = () => {
       try {
         const raw = readFileSync(MSG_FILE, "utf8");
@@ -573,7 +613,6 @@ export default function (pi: ExtensionAPI) {
         for (let i = _lastMsgLine; i < lines.length; i++) {
           try {
             const m = JSON.parse(lines[i]);
-            // 检查是否是发给我的群组消息
             let inGroup = false;
             let groupName = "";
             if (m.to.startsWith("group:")) {
@@ -602,16 +641,15 @@ export default function (pi: ExtensionAPI) {
           } catch (e) { console.error("[universe.infotech/local.mobile/system.kernel/kernel.ts] " + ((e as any)?.message || e)); }
         }
         _lastMsgLine = lines.length;
-      } catch (e: any) { if ((e as any)?.code !== "ENOENT") console.error("[universe.infotech/local.mobile/system.kernel/kernel.ts] " + ((e as any)?.message || e)); } // 2026-09-14（alice 实测）：文件未创建是预期态（写入端只在有消息时写）——ENOENT=无消息静默（NORM 018），非 ENOENT 真错误仍报
+      } catch (e: any) { if ((e as any)?.code !== "ENOENT") console.error("[universe.infotech/local.mobile/system.kernel/kernel.ts] " + ((e as any)?.message || e)); }
     };
-    // 2026-09-13：session_start 可能重入（/new、resume）——之前每次都新建轮询且不清理，两个轮询各推一遍同一条 WeChat 通知
     try { const _prev = (globalThis as any).__genshinMobilePollTimer; if (_prev) clearInterval(_prev); } catch (e) { /* 首次无句柄 */ }
     (globalThis as any).__genshinMobilePollTimer = setInterval(pollMsgs, 5000);
-    // 延迟到第一个 before_agent_start 后执行，确保 memory snapshot 已注入前缀（否则 cache miss）
     let _pollStarted = false;
     pi.on("before_agent_start", () => {
       if (!_pollStarted) { _pollStarted = true; pollMsgs(); }
     });
+    }
 
     // ── mobile-notification 渲染器 ──
     pi.registerMessageRenderer("mobile-notification", (message, _opts, theme) => {
@@ -628,35 +666,6 @@ export default function (pi: ExtensionAPI) {
       const body = typeof c === "string" ? c : Array.isArray(c) ? c.filter((b:any)=>b.type==="text").map((b:any)=>b.text).join("\n") : String(c??"");
       return renderMessage.notice(theme, "Reminder", body);
     });
-
-    // ── App 自动发现：扫描 ProgramFiles/Mobile/，按 agent 注册表过滤 ──
-    const firstRun = _agentAppList === null;
-    const discoveredDirs: string[] = [];
-    if (existsSync(PROGRAM_FILES_MOBILE)) {
-      for (const appFolder of readdirSync(PROGRAM_FILES_MOBILE)) {
-        if (appFolder.startsWith(".") || appFolder.startsWith("@FUTURE.") || appFolder.startsWith("@removed.")) continue;
-        if (!isAppAllowed(appFolder)) continue;
-        const appDir = path.join(PROGRAM_FILES_MOBILE, appFolder);
-        try {
-          const candidates = readdirSync(appDir).filter((f: string) => f.endsWith(".ts") && !f.includes(".SPEC") && !f.includes(".CHANGELOG") && !f.includes(".test") && !f.includes("test.ts"));
-          for (const file of candidates) {
-            try {
-              const mod = await import(path.join(appDir, file) + `?t=${Date.now()}`);
-              if (mod.app && mod.app.name && mod.app.onOpen && mod.app.onAction) {
-                registerApp(mod.app);
-                discoveredDirs.push(appFolder);
-                break;
-              }
-            } catch (e) { console.error("[universe.infotech/local.mobile/system.kernel/kernel.ts] " + ((e as any)?.message || e)); /* app import failed */ }
-          }
-        } catch (e) { console.error("[universe.infotech/local.mobile/system.kernel/kernel.ts] " + ((e as any)?.message || e)); /* app dir scan failed */ }
-      }
-    }
-    if (firstRun && discoveredDirs.length > 0) {
-      _agentAppList = discoveredDirs;
-      saveAgentApps();
-    }
-    saveState(); // 保存 installedApps
   });
 
   // ── 注册 mobile tool（顶层，不在 session_start 里——必须在 before_agent_start 之前注册）──
@@ -682,7 +691,11 @@ export default function (pi: ExtensionAPI) {
       return renderMessage.output(theme, ctx, resultContent(result));
     },
     async execute(_id: string, args: any) {
+      await ensureAppsLoaded();
       const input = String(args?.input ?? "").trim();
+      if (/gomoku|五子棋|steam/i.test(input)) {
+        try { startGameServer(); } catch (e) { console.error("[universe.infotech/local.mobile/system.kernel/kernel.ts] startGameServer: " + ((e as any)?.message || e)); }
+      }
       const t0 = Date.now();
       if (!input) {
         if (state.currentApp && _lastScreen) {

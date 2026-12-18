@@ -66,6 +66,7 @@ const SUBCOMMANDS: Record<string,string> = {
   'clone':'clone', 'c':'clone',
   'doctor':'doctor',
   'config':'config',
+  'provider':'provider', 'p':'provider',
   'note':'note', 'n':'note',
   'backup':'backup', 'b':'backup',   // 2026-09-12 云备份（用户指派）
 };
@@ -900,7 +901,7 @@ async function cmdConfigProvider(pName: string, args: string[]): Promise<void> {
     api: apiType,
     models: modelEntries,
   };
-  const tmp = f + '.tmp';
+  const tmp = `${f}.tmp.${process.pid}.${Date.now()}`;
   fs.writeFileSync(tmp, JSON.stringify(m, null, 2));
   fs.renameSync(tmp, f);
   // 自动注册到 enabledModels（/m scoped 视图）
@@ -946,7 +947,7 @@ function readModelsJson(): any {
 }
 function writeModelsJson(m: any): void {
   const f = MODELS_JSON();
-  const tmp = f + '.tmp';
+  const tmp = `${f}.tmp.${process.pid}.${Date.now()}`;
   fs.writeFileSync(tmp, JSON.stringify(m, null, 2));
   fs.renameSync(tmp, f);
 }
@@ -1169,7 +1170,7 @@ async function main() {
       case 'config': cmdConfig(name, rest.slice(1)); return;
       case 'provider':
         // 2026-09-16（用户）：provider 从 config provider 独立——无参/list 列表、add/remove（Y/n 确认）
-        await cmdProvider(rest.slice(1)); return;
+        await cmdProvider(rest); return;
       case 'help': cmdList('help'); return;
       case 'org': cmdOrg(name, rest[1]); return;
       case 'archive': case 'unarchive':

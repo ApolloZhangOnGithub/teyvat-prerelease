@@ -41,9 +41,10 @@ function appendToLastText(node, suffix) {
 function langFromPath(p) {
   if (!p) return undefined;
   const ext = p.split('.').pop()?.toLowerCase();
-  const map = { ts:'typescript', js:'javascript', py:'python', sh:'bash', bash:'bash', zsh:'bash',
+  const map = { ts:'typescript', js:'javascript', mjs:'javascript', cjs:'javascript', py:'python', sh:'bash', bash:'bash', zsh:'bash',
     json:'json', yaml:'yaml', yml:'yaml', md:'markdown', html:'html', css:'css', sql:'sql',
-    rs:'rust', go:'go', java:'java', c:'c', cpp:'cpp', h:'c', hpp:'cpp', rb:'ruby', swift:'swift' };
+    rs:'rust', go:'go', java:'java', c:'c', cpp:'cpp', h:'c', hpp:'cpp', rb:'ruby', swift:'swift',
+    wiki:'markdown', issue:'markdown', index:'markdown', spec:'markdown', norm:'markdown', proposal:'markdown', lesson:'markdown', chr:'markdown', dna:'markdown' };
   return map[ext] || ext;
 }
 
@@ -645,7 +646,12 @@ export class ToolExecutionComponent extends Container {
     }
     invalidate() {
         super.invalidate();
-        this.updateDisplay();
+        // 仅在主题实际切换或首次渲染时才重建内容（避免每次 resize/全局 invalidate 对数百张历史卡片重跑语法高亮）
+        const curThemeKey = theme?.name || theme?.fg;
+        if (this._lastThemeKey !== curThemeKey) {
+            this._lastThemeKey = curThemeKey;
+            this.updateDisplay();
+        }
     }
     render(width) {
         const viewMode = globalThis.__piViewMode || "full";

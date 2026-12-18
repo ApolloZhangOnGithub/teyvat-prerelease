@@ -78,11 +78,13 @@ const researchLogits = {
     this._writers.clear();
   },
 };
-// flush on exit (best-effort; normal exits flush automatically, this covers
-// SIGINT/SIGTERM and prevents tail loss).
-process.once("exit", () => { try { researchLogits.closeAll(); } catch { /* ignore */ } });
-process.once("SIGINT", () => { try { researchLogits.closeAll(); } catch { /* ignore */ } });
-process.once("SIGTERM", () => { try { researchLogits.closeAll(); } catch { /* ignore */ } });
+// 进程退出时 flush 已打开的 gzip 流（仅对有活跃 writer 的 research agent 生效；
+// 不注册 SIGINT/SIGTERM 监听，避免吞掉 Node 默认信号退出行为）。
+process.once("exit", () => {
+  if (researchLogits._writers.size > 0) {
+    try { researchLogits.closeAll(); } catch { /* 退出收尾忽略 flush 错误 */ }
+  }
+});
 
 /**
  * Check if conversation messages contain tool calls or tool results.
@@ -752,9 +754,11 @@ function addCacheControlToSystemPrompt(messages, cacheControl) {
     }
 }
 function addCacheControlToLastConversationMessage(messages, cacheControl) {
+    // 包含 role==="tool"：OpenRouter Anthropic 工具循环期间连续多步是 assistant(content:null)→tool，
+    // 此前跳过 tool 会让断点滞留在很久以前的老 user 消息，中间全部工具输出按未缓存计费。
     for (let i = messages.length - 1; i >= 0; i--) {
         const message = messages[i];
-        if (message.role === "user" || message.role === "assistant") {
+        if (message.role === "user" || message.role === "assistant" || message.role === "tool") {
             if (addCacheControlToMessage(message, cacheControl)) {
                 return;
             }
@@ -772,7 +776,7 @@ function addCacheControlToInstructionMessage(message, cacheControl) {
     return addCacheControlToTextContent(message, cacheControl);
 }
 function addCacheControlToMessage(message, cacheControl) {
-    if (message.role === "user" || message.role === "assistant") {
+    if (message.role === "user" || message.role === "assistant" || message.role === "tool") {
         return addCacheControlToTextContent(message, cacheControl);
     }
     return false;
@@ -1038,16 +1042,24 @@ export function convertMessages(model, context, compat) {
     {
       const out = [];
       const expectedIds = new Set();
+      const needsReasoningContent = Boolean(compat.requiresReasoningContentOnAssistantMessages && model.reasoning);
       for (const p of params) {
         if (p.role === "tool") {
           if (expectedIds.has(p.tool_call_id)) {
             expectedIds.delete(p.tool_call_id);
           } else {
-            out.push({
+            // 遇到不匹配的孤儿 tool 前先冲刷先前尚未配齐的 expectedIds，避免交错导致 400
+            for (const id of expectedIds) {
+              out.push({ role: "tool", content: "No result provided", tool_call_id: id });
+            }
+            expectedIds.clear();
+            const synthAssistant = {
               role: "assistant",
               content: null,
               tool_calls: [{ id: p.tool_call_id, type: "function", function: { name: "unknown", arguments: "{}" } }],
-            });
+            };
+            if (needsReasoningContent) synthAssistant.reasoning_content = "";
+            out.push(synthAssistant);
           }
           out.push(p);
         } else {

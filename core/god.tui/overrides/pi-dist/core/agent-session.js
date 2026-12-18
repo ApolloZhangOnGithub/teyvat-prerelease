@@ -983,8 +983,7 @@ export class AgentSession {
                     });
                 }
             }
-            // Apply extension-modified system prompt, or reset to base
-            this._applyRunSystemPrompt(result?.systemPrompt);
+            // 留到 _runAgentPrompt 串行锁内统一调用 _applyRunSystemPrompt，避免与并发 _flushBatch 中途互相覆写 systemPrompt
             runSystemPrompt = result?.systemPrompt;
         }
         catch (error) {
@@ -1157,15 +1156,15 @@ export class AgentSession {
         if (options?.deliverAs === "nextTurn") {
             this._pendingNextTurnMessages.push(appMessage);
         }
-        else if (options?.deliverAs === "interrupt") {
+        else if (options?.deliverAs === "interrupt" && options?.triggerTurn !== false) {
             // teyvat 2026-08-14：interrupt 投递 = 强制切断（与用户输入同级：先 abort 当前 run 再立即注入）。
-            // 复用缓冲管线但不等 50ms 批延迟：先 abort，30ms 后 flush（_flushBatch 在 run 未停时自会重试）。
+            // 仅对 triggerTurn!==false 生效（防纯 UI/错误停机通知 30ms 后触发新 LLM turn 导致 402 死循环）。
             this._pendingBatchMessages.push(appMessage);
             clearTimeout(this._batchTimer);
             if (this._isAgentRunActive) {
                 try { this.abort().catch((e) => console.error("[god.tui/overrides/pi-dist/core/agent-session.js] interrupt: abort() rejected: " + (e?.message || e))); } catch (e) { console.error("[god.tui/overrides/pi-dist/core/agent-session.js] " + (e?.message || e)); }
             }
-            this._batchTimer = setTimeout(() => this._flushBatch(), 30);
+            this._batchTimer = setTimeout(() => { this._flushBatch().catch((e) => console.error("[agent-session] _flushBatch(interrupt): " + (e?.stack || e))); }, 30);
         }
         else if (this.isStreaming) {
             if (options?.deliverAs === "followUp") {
@@ -1179,7 +1178,7 @@ export class AgentSession {
             // 缓冲管线：收集并发到达的消息，50ms 后统一合并注入
             this._pendingBatchMessages.push(appMessage);
             clearTimeout(this._batchTimer);
-            this._batchTimer = setTimeout(() => this._flushBatch(), 50);
+            this._batchTimer = setTimeout(() => { this._flushBatch().catch((e) => console.error("[agent-session] _flushBatch(batch): " + (e?.stack || e))); }, 50);
         }
         else {
             this.agent.state.messages.push(appMessage);
@@ -1203,7 +1202,7 @@ export class AgentSession {
             // （后台命令完成等 triggerTurn 消息若恰在 turn 收尾窗口到达，直接丢弃会让结果永远消失）
             this._pendingBatchMessages.push(...messages);
             clearTimeout(this._batchTimer);
-            this._batchTimer = setTimeout(() => this._flushBatch(), 200);
+            this._batchTimer = setTimeout(() => { this._flushBatch().catch((e) => console.error("[agent-session] _flushBatch(retry): " + (e?.stack || e))); }, 200);
             return;
         }
         // ISSUE 288（2026-12-18）：自治/系统消息（memory-snapshot / social-message / continuous-cmd-done / continuous-next）
@@ -1862,7 +1861,8 @@ export class AgentSession {
             if (willRetry) {
                 const messages = this.agent.state.messages;
                 const lastMsg = messages[messages.length - 1];
-                if (lastMsg?.role === "assistant" && lastMsg.stopReason === "error") {
+                // 截断溢出（stopReason==="length"）同样需弹出末尾不完整 assistant，否则后续 agent.continue() 必抛异常
+                if (lastMsg?.role === "assistant" && (lastMsg.stopReason === "error" || lastMsg.stopReason === "length")) {
                     this.agent.state.messages = messages.slice(0, -1);
                 }
                 return true;

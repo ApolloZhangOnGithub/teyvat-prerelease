@@ -453,11 +453,12 @@ export default function (pi: ExtensionAPI) {
   // ── tool_call: Write gate (spec required) ────────────────────────
   pi.on("tool_call", async (event: any, _ctx: any) => {
     if (_trustReady) await _trustReady;
-    // ── Authorization check: 写/改/bash 必须在 workDir 或 trusted dir ──
+    // ── Authorization check: 写/改/bash/execute 必须在 workDir 或 trusted dir ──
+    const isShellTool = event.toolName === "bash" || (event.toolName === "execute" && (!((event.input as any)?.action) || (event.input as any)?.action === "run"));
     let authPath = (event.input as any).path ?? (event.input as any).file_path ?? "";
-    // bash 没有 path 字段 → 从 command 抠目标路径。尽量抠全：重定向 > >> >| / cp mv ln install dest /
-    // dd of= / tee / rm rmdir mkdir touch truncate。（以前抠不到就 fail-open 放行 = 沙箱被绕过的根。）
-    if (!authPath && event.toolName === "bash") {
+    // bash/execute 没有 path 字段 → 从 command 抠目标路径。尽量抠全：重定向 > >> >| / cp mv ln install dest /
+    // dd of= / tee / rm rmdir mkdir touch truncate。（以前只查 bash，execute 绕过全部 /tmp/#human/白名单护栏）
+    if (!authPath && isShellTool) {
       const cmd: string = (event.input as any).command ?? "";
       const m = cmd.match(/(?:>>?|>\|)\s*['"]?([^\s'"&|;]+)/) ??
                 cmd.match(/\b(?:cp|mv|ln|install)\s+(?:-\S+\s+)*\S+\s+['"]?([^\s'"&|;]+)/) ??
@@ -467,12 +468,12 @@ export default function (pi: ExtensionAPI) {
       if (m) authPath = m[1]!;
       else if (/\b(?:rm|rmdir)\b/.test(cmd)) {
         // 有删除操作却抠不到目标(复杂引号/变量/通配) → 绝不 fail-open。误删工作区外的东西比拦一下严重得多。
-        return { block: true, reason: i18n("这条 bash 含 rm/rmdir 删除操作，但抠不到能核对的目标路径 —— 为防误删工作区外的东西，先拦下。把要删的路径写明确（绝对路径）再来。", "This bash command contains rm/rmdir deletes, but the target path cannot be extracted for verification — to avoid deleting something outside the workdir, it is blocked. Write the path explicitly (absolute) and retry.") };
+        return { block: true, reason: i18n("这条命令含 rm/rmdir 删除操作，但抠不到能核对的目标路径 —— 为防误删工作区外的东西，先拦下。把要删的路径写明确（绝对路径）再来。", "This command contains rm/rmdir deletes, but the target path cannot be extracted for verification — to avoid deleting something outside the workdir, it is blocked. Write the path explicitly (absolute) and retry.") };
       }
     }
 
-    // ── AgentWorkDir 自由区：agent 自己的目录常开，越过系统保护与治理 gate（bash 不豁免，仍走下方各拦截）──
-    if (authPath && event.toolName !== "bash" && isOwnWorkDir(resolve(authPath))) {
+    // ── AgentWorkDir 自由区：agent 自己的目录常开，越过系统保护与治理 gate（bash/execute 不豁免，仍走下方各拦截）──
+    if (authPath && !isShellTool && isOwnWorkDir(resolve(authPath))) {
       await mkdir(agentWorkDir(), { recursive: true }).catch(() => {});
       return undefined;
     }
@@ -747,7 +748,7 @@ export default function (pi: ExtensionAPI) {
       if (tn === "read" || tn === "view") { if (ip) mark(dirname(ip)); const readme = join(dirname(ip), "dir.README"); if (ip && basename(ip) === "dir.README") { try { readmesSeen.add(resolve(ip)); } catch (e) { console.error("[spirit.bio.organs/hands.fileacts/fileacts.ts] " + ((e as any)?.message || e)); } } }
       else if (tn === "ls" || tn === "list" || tn === "glob" || tn === "grep" || tn === "find") { if (ip) mark(ip); }
       else if (tn === "write") { if (ip) mark(dirname(ip)); }
-      else if (tn === "bash") {
+      else if (tn === "bash" || tn === "execute") {
         const m = (inp.command || "").match(/\b(?:ls|find|tree|cat)\b[^|;&<>]*?\s(\/?[\w.~@/+-]+)/);
         if (m) mark(m[1]);
       }
@@ -764,26 +765,29 @@ export default function (pi: ExtensionAPI) {
       // 2026-09-15（ISSUE 255，用户怒批 server.mjs WARN 后提前修）：.js/.mjs 也改 bun build——
       // node --check 对 .js 按 CJS 解析、对 .mjs 的顶层 await 也误判——teyvat 全生态 ESM（顶层 await/import 常见），
       // bun build 按 ESM 原生解析不误报；.cjs 保留 node --check（CJS 语义正确）。
-      const checker = ext === "ts" || ext === "tsx" || ext === "js" || ext === "mjs" ? "bun build --no-bundle"
-        : ext === "cjs" ? "node --check"
-        : ext === "py" ? "python3 -m py_compile"
-        : ext === "go" ? "gofmt -e" // 2026-09-14：go build <file> 会把二进制丢进 cwd；gofmt -e 只查语法
-        : null; // rs：cargo check 不接受单文件参数，原写法在装了 cargo 的机器上每次 .rs 编辑都误报"语法错误"
-      if (checker) {
+      const checkerSpec: [string, string[]] | null =
+        ext === "ts" || ext === "tsx" || ext === "js" || ext === "mjs" ? ["bun", ["build", "--no-bundle"]]
+        : ext === "cjs" ? ["node", ["--check"]]
+        : ext === "py" ? ["python3", ["-m", "py_compile"]]
+        : ext === "go" ? ["gofmt", ["-e"]]
+        : null;
+      if (checkerSpec) {
         try {
-          // 2026-09-16（用户：syntax 检查阻塞）——原用 execSync（同步阻塞事件循环，每次 edit/write 卡住）。
-          // 改异步 execFile：不阻塞事件循环，检查在后台跑。
+          // 直接传 argv 数组给 execFile（不经 /bin/sh -c），消除文件名含特殊字符时的命令注入面
           const { execFile } = await import("node:child_process");
-          const st = await new Promise<{ code: number | null; err: string }>((resolveCheck) => {
-            execFile("/bin/sh", ["-c", `${checker} "${filePath}"`], { encoding: "utf8", timeout: 10000 }, (err: any, _stdout: any, stderr: any) => {
-              resolveCheck({ code: err?.code ?? (err ? 1 : 0), err: ((err?.stdout || stderr || err?.message || "") as any).toString() });
+          const [bin, baseArgs] = checkerSpec;
+          const st = await new Promise<{ code: number | null; err: string; enoent?: boolean }>((resolveCheck) => {
+            execFile(bin, [...baseArgs, filePath], { encoding: "utf8", timeout: 10000 }, (err: any, _stdout: any, stderr: any) => {
+              resolveCheck({
+                code: err?.code === "ENOENT" ? 127 : (typeof err?.code === "number" ? err.code : (err ? 1 : 0)),
+                err: ((err?.stdout || stderr || err?.message || "") as any).toString(),
+                enoent: err?.code === "ENOENT",
+              });
             });
           });
           if (st.code !== 0) {
             const err = st.err.slice(0, 500);
-            // 检查器本身不可用（未装 bun/python3 等，shell 返回 127）不算「语法错误」，静默跳过——
-            // 避免环境差异把每次编辑都刷成误报（原 TS5112 即此类误报）。
-            if (st.code === 127 || /command not found/.test(err)) return;
+            if (st.enoent || st.code === 127 || /command not found/.test(err)) return;
             // 2026-09-23（用户：bun "already declared" 等错误末尾会重复列一次出错源码行）——剥掉末尾重复的源码帧
             let _errClean = err;
             const _errLines = err.split("\n");
@@ -830,12 +834,20 @@ export default function (pi: ExtensionAPI) {
             execFile("bun", ["spirit.bio.gene/polymerase.ts"], { encoding: "utf8", timeout: 10000, cwd: root }, (_err: any, stdout: any) => resolveTr(String(stdout || "")));
           });
           if (out.includes("✗ error") || out.includes("WARN:")) {
-            // 直接追加到 event 结果，模型立即可见
+            // 直接追加到 event 结果，模型立即可见（防御 event.result.content 缺失）
             const lines = out.split("\n").filter((l: string) => l.includes("✗") || l.includes("WARN:"));
-            (event as any).result.content.unshift({ type: "text", text: i18n(`\nDNA 装配反馈:\n${lines.join("\n")}`, `\nDNA assembly feedback:\n${lines.join("\n")}`) });
+            const rc = (event as any)?.result?.content;
+            if (Array.isArray(rc)) {
+              rc.unshift({ type: "text", text: i18n(`\nDNA 装配反馈:\n${lines.join("\n")}`, `\nDNA assembly feedback:\n${lines.join("\n")}`) });
+            }
           }
         } catch (e: any) {
-          (event as any).result.content.unshift({ type: "text", text: i18n(`\nDNA 装配失败: ${e.message}`, `\nDNA assembly failed: ${e.message}`) });
+          const rc = (event as any)?.result?.content;
+          if (Array.isArray(rc)) {
+            rc.unshift({ type: "text", text: i18n(`\nDNA 装配失败: ${e.message}`, `\nDNA assembly failed: ${e.message}`) });
+          } else {
+            console.error("[spirit.bio.organs/hands.fileacts/fileacts.ts] DNA assembly failed: " + (e?.message || e));
+          }
         }
       }
 

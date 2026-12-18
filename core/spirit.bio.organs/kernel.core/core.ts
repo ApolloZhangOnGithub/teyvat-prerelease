@@ -56,7 +56,7 @@ import technology_mobile from "#infotech_mobile";
 import body_social from "#social_communicate";
 import body_help from "#kernel_help";   // help 工具：按需查询工具用法（system prompt 只给摘要，详情走 help）
 
-import { sendCustomMessage, MESSAGE_TYPES, flushTools } from "#kernel_backbone";
+import { sendCustomMessage, MESSAGE_TYPES, flushTools, resetBackbonePi } from "#kernel_backbone";
 import { initBlockrender } from "#tui_blockrender";
 import { Text, Container } from "@earendil-works/pi-tui";
 initBlockrender(Text, Container);
@@ -149,6 +149,8 @@ export default function kernelMain(pi: ExtensionAPI) {
     } catch (e) { console.error("[kernel.core] attach init: " + ((e as any)?.message || e)); }
     return;
   }
+  // /reload 时模块缓存保留旧 backbone._pi；先重置确保后续各器官重新注册到新的 pi 实例
+  resetBackbonePi();
   // PROPOSAL 044 Stage B：Worker 侧安装 TEYVAT 领域协议桥（零 TUI 依赖，服务 daemon/attach/Web 客户端）
   try { installRpcBridge(pi); } catch (e) { console.error("[kernel.core] installRpcBridge: " + ((e as any)?.message || e)); }
   // 自动备份调度（从 bioclock 迁入 backup.ts，此处启动）
@@ -159,14 +161,43 @@ export default function kernelMain(pi: ExtensionAPI) {
   (globalThis as any).__genshinSendCustomMessage = (type: string, content: string, details?: unknown, overrides?: any) => {
     try { sendCustomMessage(pi, type, content, details, overrides); } catch (e) { console.error("[spirit.bio.organs/kernel.core/core.ts] " + ((e as any)?.message || e)); }
   };
-  // ── 收集工具描述：注册时记录 messageDescription，before_agent_start 时注入 system prompt ──
+  // ── 收集工具描述并规范化 JSON Schema（messageDescription → description）──
+  // 递归把 TypeBox 参数里的 messageDescription 映射为标准 JSON Schema description 并移除非标准键，
+  // 保留 Symbol 键以兼容 TypeBox 校验，避免发给模型时 description=undefined 且白烧冗余 token。
+  const _normalizeToolSchema = (node: any): any => {
+    if (!node || typeof node !== "object") return node;
+    if (Array.isArray(node)) return node.map(_normalizeToolSchema);
+    const out: any = {};
+    for (const sym of Object.getOwnPropertySymbols(node)) {
+      out[sym] = node[sym];
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (k === "messageDescription") {
+        if (out.description === undefined && typeof v === "string") out.description = v;
+        continue;
+      }
+      out[k] = _normalizeToolSchema(v);
+    }
+    return out;
+  };
   const _toolDescs = new Map<string, string>();
   const _origRegisterTool = pi.registerTool.bind(pi);
   pi.registerTool = (def: any) => {
-    if (def.name && def.messageDescription) {
+    if (def?.name && def.messageDescription) {
       _toolDescs.set(def.name, def.messageDescription);
     }
-    return _origRegisterTool(def);
+    if (!def || typeof def !== "object") return _origRegisterTool(def);
+    const topDesc = def.description
+      || (typeof def.promptSnippet === "string" && def.promptSnippet.trim())
+      || (typeof def.messageDescription === "string" && def.messageDescription.trim().split("\n")[0].slice(0, 240))
+      || def.label
+      || def.name;
+    const normalized = {
+      ...def,
+      description: topDesc,
+      ...(def.parameters ? { parameters: _normalizeToolSchema(def.parameters) } : {}),
+    };
+    return _origRegisterTool(normalized);
   };
 
   // ── 字段别名：teyvat 的命名 → genshin 框架的命名。拦截 sendMessage 自动映射。
@@ -321,9 +352,14 @@ export default function kernelMain(pi: ExtensionAPI) {
     // 保留框架追加的尾部信息（date/cwd/context files）
     if (_coreDna) {
       const base = event.systemPrompt || "";
-      // 框架尾部：从 "Current date:" 开始的部分
-      const dateIdx = base.lastIndexOf("\nCurrent date:");
-      const tail = dateIdx >= 0 ? base.slice(dateIdx) : "";
+      // 保留框架尾部信息（<project_context> / Current working directory / Current date，取最早出现的锚点）
+      const anchors = [
+        base.indexOf("\n\n<project_context>"),
+        base.lastIndexOf("\nCurrent working directory:"),
+        base.lastIndexOf("\nCurrent date:"),
+      ].filter((idx) => idx >= 0);
+      const tailIdx = anchors.length > 0 ? Math.min(...anchors) : -1;
+      const tail = tailIdx >= 0 ? base.slice(tailIdx) : "";
       _frozenSystemPrompt = _coreDna + toolSection + tail;
     } else if (toolLines.length) {
       _frozenSystemPrompt = event.systemPrompt + toolSection;
@@ -532,14 +568,13 @@ export default function kernelMain(pi: ExtensionAPI) {
       // ── 会话级工具覆盖（/tools <name> toggle，RuntimeCache/tools-session.json）──
       // 覆盖优先级：会话 > 模型 > manifest default。会话可启用 default:false 的工具。
       try {
-        const pid = (globalThis as any).__genshinPersonId || (globalThis as any).__genshinPersonDir?.split("/").pop() || "";
+        const sfPid = sf?.match(/\/(?:SessionData|sessions|memory)\/([a-f0-9]+)\//)?.[1] || "";
+        const pid = sfPid || personId() || (globalThis as any).__genshinPersonId || process.env.PAIMON_AGENT_ID || "";
         if (pid) {
           const sessPath = join(runtimeCacheDir(pid), "tools-session.json");
           if (existsSync(sessPath)) {
             const sessOv = JSON.parse(readFileSync(sessPath, "utf8")) || {};
-            const current = pi.getActiveTools();
-            const lower = current.map((t: string) => t.toLowerCase());
-            const out: string[] = [...current];
+            const out: string[] = [...(pi.getActiveTools() ?? [])];
             // manifest 全部工具名（含 default:false）——会话启用时从这里校验并取规范名
             const manifestPath = resolve(DIRS.core, "spirit.bio.gene/tools.manifest.json");
             let allNames: string[] = [];
@@ -548,13 +583,13 @@ export default function kernelMain(pi: ExtensionAPI) {
               allNames = Object.keys(m.tools || {});
             } catch (e) { console.error("[spirit.bio.organs/kernel.core/core.ts] " + ((e as any)?.message || e)); }
             for (const [k, v] of Object.entries(sessOv)) {
-              const i = lower.indexOf(k.toLowerCase());
-              if (v === true && i < 0) {
+              const idx = out.findIndex((t: string) => t.toLowerCase() === k.toLowerCase());
+              if (v === true && idx < 0) {
                 // 启用：只加 manifest 声明的工具（防污染 activeTools）
                 const canon = allNames.find((n) => n.toLowerCase() === k.toLowerCase());
                 if (canon) out.push(canon);
-              } else if (v === false && i >= 0) {
-                out.splice(i, 1);
+              } else if (v === false && idx >= 0) {
+                out.splice(idx, 1);
                 _removedByOverride.add(k.toLowerCase());
               }
             }

@@ -19,16 +19,24 @@ export async function execCommand(command, args, cwd, options) {
         let stderr = "";
         let stdoutFull = false;
         let killed = false;
+        let exited = false;
         let timeoutId;
+        let sigkillTimer;
+        proc.once("exit", () => {
+            exited = true;
+            if (sigkillTimer) { clearTimeout(sigkillTimer); sigkillTimer = undefined; }
+        });
         const killProcess = () => {
             if (!killed) {
                 killed = true;
-                proc.kill("SIGTERM");
-                setTimeout(() => {
-                    if (!proc.killed) {
-                        proc.kill("SIGKILL");
+                try { proc.kill("SIGTERM"); } catch { /* 进程可能已退出 */ }
+                // proc.kill("SIGTERM") 会立刻将 proc.killed 置为 true，必须以真实 exit 事件判定是否存活
+                sigkillTimer = setTimeout(() => {
+                    if (!exited) {
+                        try { proc.kill("SIGKILL"); } catch { /* 进程可能已退出 */ }
                     }
                 }, 5000);
+                if (sigkillTimer.unref) sigkillTimer.unref();
             }
         };
         if (options?.signal) {

@@ -223,7 +223,7 @@ export function isToolDisabled(toolName: string): boolean {
     try {
       const sf = JSON.parse(readFileSync(userFile("settings.json"), "utf8"));
       if ((sf.tools?.disabled || []).includes(toolName)) return true;
-    } catch (e) { console.error("[spirit.bio.organs/kernel.heart/heart-state.ts] " + ((e as any)?.message || e)); }
+    } catch (e) { if ((e as any)?.code !== "ENOENT") console.error("[spirit.bio.organs/kernel.heart/heart-state.ts] " + ((e as any)?.message || e)); }
     // 元意识 hibernate 额外条件：主意识必须先 hibernate
     if (role === "metaconsciousness" && toolName === "hibernate") {
       const pid = (globalThis as any).__genshinPersonId || "";

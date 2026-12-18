@@ -247,10 +247,11 @@ export class FooterComponent {
             const _pid = globalThis.__genshinPersonId || process.env.PAIMON_AGENT_ID || "";
             if (_pid) {
               const _gf = `${homedir()}/.teyvat/AgentFileData/MonitorData/${_pid}/growth.jsonl`;
-              if (existsSync(_gf)) {
-                const _lines = readFileSync(_gf, "utf8").trim().split("\n");
+              const _gRaw = cachedReadFile(_gf);
+              if (_gRaw) {
+                const _lines = _gRaw.trim().split("\n");
                 for (let _i = _lines.length - 1; _i >= 0 && _i >= _lines.length - 50; _i--) {
-                  try { const _o = JSON.parse(_lines[_i]); if (_o && typeof _o.ratio === "number") { _lastGrowthTokens = _o.api_tokens || 0; _lastGrowthTs = _o.ts || null; break; } } catch { /* 坏行跳过 */ }
+                  try { const _o = JSON.parse(_lines[_i]); if (_o && (typeof _o.ratio === "number" || typeof _o.api_ratio === "number")) { _lastGrowthTokens = _o.api_tokens || 0; _lastGrowthTs = _o.ts || null; break; } } catch { /* 坏行跳过 */ }
                 }
               }
             }
@@ -342,61 +343,7 @@ export class FooterComponent {
           memStr = theme.fg("dim", memStr);
         }
         statsParts.push(memStr);
-        let statsLeft = statsParts.join(" ");
-        // Add model name on the right side, plus thinking level if model supports it
-        const modelName = state.model?.id || "no-model";
-        let statsLeftWidth = visibleWidth(statsLeft);
-        // If statsLeft is too wide, truncate it
-        if (statsLeftWidth > width) {
-            statsLeft = truncateToWidth(statsLeft, width, "...");
-            statsLeftWidth = visibleWidth(statsLeft);
-        }
-        // Calculate available space for padding (minimum 2 spaces between stats and model)
-        const minPadding = 2;
-        // Show thinking level only when multiple levels are available
-        let rightSideWithoutProvider = modelName;
-        if (state.model?.reasoning) {
-            const thinkingLevel = state.thinkingLevel || "off";
-            const levels = state.availableThinkingLevels;
-            const showLevel = levels && levels.length > 1;
-            if (showLevel) {
-                rightSideWithoutProvider =
-                    thinkingLevel === "off" ? `${modelName} • thinking off` : `${modelName} • ${thinkingLevel}`;
-            }
-        }
-        // Prepend the provider in parentheses if there are multiple providers and there's enough room
-        // ISSUE 129：新 Footer 供应商功能开（默认）时 line1 已显示 hosting 托管商，此处冗余的通道名括号停用；
-        // 仅当用户在 /u 关闭 Footer 供应商（__genshinFooterProvider === false）时保留旧行为。
-        let rightSide = rightSideWithoutProvider;
-        if (globalThis.__genshinFooterProvider === false && this.footerData.getAvailableProviderCount() > 1 && state.model) {
-            rightSide = `(${state.model.provider}) ${rightSideWithoutProvider}`;
-            if (statsLeftWidth + minPadding + visibleWidth(rightSide) > width) {
-                // Too wide, fall back
-                rightSide = rightSideWithoutProvider;
-            }
-        }
-        const rightSideWidth = visibleWidth(rightSide);
-        const totalNeeded = statsLeftWidth + minPadding + rightSideWidth;
-        let statsLine;
-        if (totalNeeded <= width) {
-            // Both fit - add padding to right-align model
-            const padding = " ".repeat(width - statsLeftWidth - rightSideWidth);
-            statsLine = statsLeft + padding + rightSide;
-        }
-        else {
-            // Need to truncate right side
-            const availableForRight = width - statsLeftWidth - minPadding;
-            if (availableForRight > 0) {
-                const truncatedRight = truncateToWidth(rightSide, availableForRight, "");
-                const truncatedRightWidth = visibleWidth(truncatedRight);
-                const padding = " ".repeat(Math.max(0, width - statsLeftWidth - truncatedRightWidth));
-                statsLine = statsLeft + padding + truncatedRight;
-            }
-            else {
-                // Not enough space for right side at all
-                statsLine = statsLeft;
-            }
-        }
+        // [已移除无用死代码 statsLine 计算：原先每帧计算 statsLine 宽/截断/padding 但从未返回]
         // [DISABLED 2026-08-15] 元意识/海马体状态灯行暂时禁用
         // const scHc = getScHcStatus(fullId);
         // const dotColor = (s) => s === "running" ? "success" : s === "hibernated" ? "warning" : s === "disabled" ? "dim" : "error";
@@ -431,12 +378,12 @@ export class FooterComponent {
           // 2026-09-24（用户：只对 deepseek 显示余额，非 deepseek 或查不到就完全不显示，不出现 bal n/a）
           const _curProv = (state.model?.provider || globalThis.__genshinGetModel?.()?.provider || "");
           if (_curProv === "deepseek") {
-            // 优先读本机共享缓存 balance.json（所有 agent 一致，checkBalanceShared 写）
+            // 优先读本机共享缓存 balance.json（走 1s cachedReadFile，避免每帧同步读盘）
             let bal = globalThis.__genshinBalanceCache;
             try {
-              const _bf = `${homedir()}/.teyvat/RuntimeCache/balance.json`;
-              if (existsSync(_bf)) {
-                const _b = JSON.parse(readFileSync(_bf, "utf8"));
+              const _bRaw = cachedReadFile(`${homedir()}/.teyvat/RuntimeCache/balance.json`);
+              if (_bRaw) {
+                const _b = JSON.parse(_bRaw);
                 if (_b && _b.total_balance) bal = _b;
               }
             } catch { /* 共享缓存读取失败用 per-agent fallback */ }

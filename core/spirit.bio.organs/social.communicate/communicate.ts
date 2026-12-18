@@ -163,7 +163,8 @@ function readJson<T>(file: string, fallback: T): T {
 function writeJson(file: string, data: unknown): void {
   try {
     mkdirSync(dirname(file), { recursive: true });
-    const tmp = `${file}.tmp`;
+    // 唯一临时文件名：防多 agent 每 30s 并发写 registry.json/groups 时共用同一 .tmp 互相截断
+    const tmp = `${file}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
     writeFileSync(tmp, JSON.stringify(data, null, 2));
     renameSync(tmp, file);
   } catch (e: any) { logerr("SOC001", e); }

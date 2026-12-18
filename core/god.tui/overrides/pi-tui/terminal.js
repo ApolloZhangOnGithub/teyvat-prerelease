@@ -94,10 +94,14 @@ export class ProcessTerminal {
         // 而这里原来**不清缓存** → resize 后 doRender 读到的是**旧尺寸**（连 fullRedraw 判断也跟着错）
         // → 满屏错位；等 1s 缓存过期（或下一次新内容渲染）才自愈——症状完全对应。
         // 现在：resize 事件到达先让缓存失效，再转发给原 handler（读 this.resizeHandler 的实时值）。
-        process.stdout.on("resize", () => {
+        if (this._boundResizeListener) {
+            process.stdout.removeListener("resize", this._boundResizeListener);
+        }
+        this._boundResizeListener = () => {
             _wsizeAt = 0; _wsizeCols = 0; _wsizeRows = 0;
             if (this.resizeHandler) this.resizeHandler();
-        });
+        };
+        process.stdout.on("resize", this._boundResizeListener);
         // Refresh terminal dimensions - they may be stale after suspend/resume
         // (SIGWINCH is lost while process is stopped). Unix only.
         if (process.platform !== "win32") {
@@ -362,10 +366,11 @@ export class ProcessTerminal {
             this.stdinDataHandler = undefined;
         }
         this.inputHandler = undefined;
-        if (this.resizeHandler) {
-            process.stdout.removeListener("resize", this.resizeHandler);
-            this.resizeHandler = undefined;
+        if (this._boundResizeListener) {
+            process.stdout.removeListener("resize", this._boundResizeListener);
+            this._boundResizeListener = undefined;
         }
+        this.resizeHandler = undefined;
         // Pause stdin to prevent any buffered input (e.g., Ctrl+D) from being
         // re-interpreted after raw mode is disabled. This fixes a race condition
         // where Ctrl+D could close the parent shell over SSH.
@@ -393,7 +398,12 @@ export class ProcessTerminal {
         if (now - _wsizeAt < 1000 && _wsizeCols > 0) return _wsizeCols;
         try {
             const sz = process.stdout.getWindowSize ? process.stdout.getWindowSize() : undefined;
-            if (Array.isArray(sz) && sz[0] > 0) { _wsizeAt = now; _wsizeCols = sz[0]; return sz[0]; }
+            if (Array.isArray(sz) && sz[0] > 0) {
+                _wsizeAt = now;
+                _wsizeCols = sz[0];
+                if (sz[1] > 0) _wsizeRows = sz[1];
+                return sz[0];
+            }
         } catch { /* 非 TTY 回退 */ }
         return process.stdout.columns || Number(process.env.COLUMNS) || 80;
     }
@@ -402,7 +412,12 @@ export class ProcessTerminal {
         if (now - _wsizeAt < 1000 && _wsizeRows > 0) return _wsizeRows;
         try {
             const sz = process.stdout.getWindowSize ? process.stdout.getWindowSize() : undefined;
-            if (Array.isArray(sz) && sz[1] > 0) { _wsizeAt = now; _wsizeRows = sz[1]; return sz[1]; }
+            if (Array.isArray(sz) && sz[1] > 0) {
+                _wsizeAt = now;
+                if (sz[0] > 0) _wsizeCols = sz[0];
+                _wsizeRows = sz[1];
+                return sz[1];
+            }
         } catch { /* 非 TTY 回退 */ }
         return process.stdout.rows || Number(process.env.LINES) || 24;
     }

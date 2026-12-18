@@ -781,20 +781,35 @@ export class ModelRegistry {
             const tmpl = this.models.find((x) => x.provider === provider);
             if (!tmpl)
                 return undefined;
-            const synth = {
+            const synthCost = m.cost && typeof m.cost === "object"
+                ? {
+                    input: typeof m.cost.input === "number" ? m.cost.input : (tmpl.cost?.input ?? 0),
+                    output: typeof m.cost.output === "number" ? m.cost.output : (tmpl.cost?.output ?? 0),
+                    cacheRead: typeof m.cost.cache_read === "number" ? m.cost.cache_read : (tmpl.cost?.cacheRead ?? 0),
+                    cacheWrite: typeof m.cost.cache_write === "number" ? m.cost.cache_write : (tmpl.cost?.cacheWrite ?? 0),
+                }
+                : tmpl.cost;
+            const rawSynth = {
                 ...tmpl,
                 id: modelId,
                 name: m.name || modelId,
+                reasoning: typeof m.reasoning === "boolean" ? m.reasoning : tmpl.reasoning,
+                cost: synthCost,
                 contextWindow: m.limit?.context ?? tmpl.contextWindow,
                 maxTokens: m.limit?.output ?? tmpl.maxTokens,
                 input: Array.isArray(m.modalities?.input) && m.modalities.input.length > 0 ? m.modalities.input : tmpl.input,
             };
+            // 经过 applyConfiguredModelOverride，确保 models.json 中的 modelOverrides（如 maxTokens 封顶）对合成模型同样生效
+            const synth = typeof this.applyConfiguredModelOverride === "function"
+                ? this.applyConfiguredModelOverride(provider, rawSynth)
+                : rawSynth;
             if (!this.models.some((x) => x.provider === provider && x.id === modelId)) {
                 this.models.push(synth);
             }
             return synth;
         }
         catch {
+            /* 目录文件缺失或解析异常按未命中处理（NORM 018） */
             return undefined;
         }
     }

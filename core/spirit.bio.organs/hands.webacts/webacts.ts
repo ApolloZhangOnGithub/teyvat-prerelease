@@ -278,7 +278,9 @@ export default function (pi: ExtensionAPI) {
           const nfs = await import("node:fs");
           const { join } = await import("node:path");
           const { homedir } = await import("node:os");
-          const resolved = path.startsWith("/") ? path : join(process.cwd(), path);
+          const rawResolved = path.startsWith("/") ? path : join(process.cwd(), path);
+          // 软链解析防绕过：符号链接指向 ~/.ssh 或他人目录时，必须用 realpathSync 规范化后再过 uploadPathVerdict
+          const resolved = (() => { try { return nfs.realpathSync(rawResolved); } catch { /* 不存在时回退原路径由后续 readFileSync 报错 */ return rawResolved; } })();
           let _selfTrusted = false;
           try {
             const _auth = JSON.parse(nfs.readFileSync(join(homedir(), ".teyvat", "config", "authorize.json"), "utf8"));

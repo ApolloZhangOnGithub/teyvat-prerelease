@@ -436,9 +436,13 @@ export class Editor {
                 if (agentName) idParts.push(agentName);
                 if (showAgentId && pid) idParts.push(`#${pid}`);
                 if (showSessionId && sessionHash) idParts.push(`@${sessionHash}`);
-                if (idParts.length > 0) {
-                    const label = idParts.join(" ");
-                    const labelW = label.length;
+                if (idParts.length > 0 && width >= 4) {
+                    let label = idParts.join(" ");
+                    const maxLabelW = width - 3;
+                    if (visibleWidth(label) > maxLabelW) {
+                        label = sliceByColumn(label, 0, maxLabelW, true);
+                    }
+                    const labelW = visibleWidth(label);
                     const leftLen = Math.max(1, width - labelW - 2);
                     const rightLen = Math.max(0, width - leftLen - labelW);
                     result.push(this.borderColor("─".repeat(leftLen) + label + "─".repeat(rightLen)));

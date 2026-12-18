@@ -471,6 +471,8 @@ if (filter === 'archived') {
 
     hdr('设置');
     row('settings, s',           '打开交互式设置界面');
+    row('provider, p [list|add|remove]',
+                                 '管理自定义 provider（无参数=列出已配置）');
     row('config provider <名称> --base-url <url> [--token <key>] [--models id1,id2]',
                                  '配置 OpenAI 兼容 provider（自动发现模型，--models 可手动指定）');
   } else {
@@ -517,6 +519,8 @@ if (filter === 'archived') {
 
     hdr('Settings');
     row('settings, s',                   'Open interactive settings interface');
+    row('provider, p [list|add|remove]',
+                                 'Manage custom providers (no arg = list configured)');
     row('config provider <name> --base-url <url> [--token <key>] [--models id1,id2]',
                                  'Configure an OpenAI-compatible provider (auto-discovers models, --models to specify manually)');
   }

@@ -190,6 +190,9 @@ export default function (pi: ExtensionAPI) {
     if (!event?.text?.trim() || event.text === "(see attached image)") return;
     setHasUserMessage(true);
     setErrorBackoffMs(0);
+    // 人类用户输入开启新一段工作周期，重置连续运行计数与起点
+    limits().count = 0;
+    limits().startTime = Date.now();
     const inputSt = heartState();
     if (inputSt === "error-backoff" || inputSt === "error" || inputSt === "paused" || inputSt === "resting" || inputSt === "hibernated") {
       // 只有正在 wait（resting）时才标记 "user" 打断——其他状态（paused/error-backoff/
@@ -1024,12 +1027,12 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ── agent_start ──
-  pi.on("agent_start", async (_event, ctx) => {
+  pi.on("agent_start", async (_event, _ctx) => {
     (globalThis as any).__genshinReloadingSince = null; // reload 结束，恢复常规 Working 显示
     setHasUserMessage(false);
     if (heartState() === "working") {
-      limits().count = 0;
-      limits().startTime = Date.now();
+      // 不在每轮自治 agent_start 清零 limits().count（此前刚 ++ 就被清零导致安全上限永远失效）；仅首次初始化 startTime
+      if (!limits().startTime) limits().startTime = Date.now();
     } else {
       dlog(`agent_start: ${heartState()} (non-working, tools will self-guard)`);
     }
