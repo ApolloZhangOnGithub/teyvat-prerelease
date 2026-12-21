@@ -915,6 +915,14 @@ export class AgentSession {
                 expandedText = this._expandSkillCommand(expandedText);
                 expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
             }
+            // 2026-12-21（debug-01，ISSUE 298）：wait 的 terminate→abort 已把 signal 置 aborted 的窗口里，
+            // 用户消息（RPC/Studio 的 prompt streamingBehavior="steer"）若照常走 queue：
+            // loop 还会 drain 到这条 steer 起新请求 → 立刻 "Request was aborted." → agent_end(aborted)
+            // → heart 以为 steer 已送达（hadUserMessage）不续命 → 卡到用户再发一条。
+            // 修：signal 已 aborted → 先等这一轮真正 idle（waitForIdle 等 _isAgentRunActive 清），再走正常 prompt 路径。
+            if (this.isStreaming && this.agent?.signal?.aborted) {
+                await this.waitForIdle();
+            }
             // If streaming, queue via steer() or followUp() based on option
             if (this.isStreaming) {
                 if (!options?.streamingBehavior) {
