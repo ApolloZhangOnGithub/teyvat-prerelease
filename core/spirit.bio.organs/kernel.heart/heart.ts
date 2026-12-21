@@ -805,6 +805,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ── agent_end: intentions 驱动续命 ──
+  let errorRetryCount = 0; // 2026-12-20（用户）：retry 文案里显示第几次重试（成功/新错误序列开始时归零）
   pi.on("agent_end", async (event, ctx) => {
     dlog(`agent_end: kind=${heartState()}`);
 
@@ -922,16 +923,22 @@ export default function (pi: ExtensionAPI) {
         || (errObj?.status === 402 || errObj?.statusCode === 402);
       if (isFatal) {
         dlog(`agent_end: FATAL error (pause, no retry): ${errMsg}`);
-        try { sendCustomMessage(pi, "continuous-error-retry", i18n(`【系统暂停】不可恢复错误: ${String(errMsg).slice(0, 200)}。已暂停，充值/解决后按任意键恢复。`, `[paused] Fatal error: ${String(errMsg).slice(0, 200)}. Paused — press any key after resolving.`)); } catch (e) { console.error("[spirit.bio.organs/kernel.heart/heart.ts] " + ((e as any)?.message || e)); }
+        // 2026-12-20（用户：402 反复几千次刷屏/反复打 API）：致命错误不能走 sendCustomMessage（会入队 followUp → 空闲时又起新 turn → 再 402 → 再发 → 无限循环）。
+        // 改用 display-only 的 ui.notify（不进模型队列）。
+        const pauseText = i18n(`【系统暂停】不可恢复错误: ${String(errMsg).slice(0, 200)}。已暂停，充值/解决后按任意键恢复。`, `[paused] Fatal error: ${String(errMsg).slice(0, 200)}. Paused — press any key after resolving.`);
+        try { (ctx as any)?.ui?.notify?.(pauseText, "error"); } catch (e) { console.error("[spirit.bio.organs/kernel.heart/heart.ts] " + ((e as any)?.message || e)); }
+        try { dlog(`FATAL pause notified (display-only): ${pauseText.slice(0, 200)}`); } catch (e) { console.error("[spirit.bio.organs/kernel.heart/heart.ts] " + ((e as any)?.message || e)); }
         transition({ kind: "error", reason: "fatal-error" });
         return;
       }
+      errorRetryCount += 1;
       setErrorBackoffMs(errorBackoffMs() ? Math.min(errorBackoffMs() * 2, 300_000) : 20_000);
       const waitMs = errorBackoffMs();
+      const retryNo = errorRetryCount;
       const retryTimer = setTimeout(() => {
         if (heartState() !== "error-backoff") return;
         transition({ kind: "working" });
-        try { sendCustomMessage(pi, "continuous-error-retry", i18n(`【系统自动】WARN: API 错误: ${String(errMsg).slice(0, 200)}。${Math.round(waitMs / 1000)}s 后重试。`, `[auto] WARN: API error: ${String(errMsg).slice(0, 200)}. Retrying in ${Math.round(waitMs / 1000)}s.`)); } catch (e) { console.error("[spirit.bio.organs/kernel.heart/heart.ts] " + ((e as any)?.message || e)); }
+        try { sendCustomMessage(pi, "continuous-error-retry", i18n(`【系统自动】WARN: API 错误: ${String(errMsg).slice(0, 200)}。第 ${retryNo} 次重试，${Math.round(waitMs / 1000)}s 后重试。`, `[auto] WARN: API error: ${String(errMsg).slice(0, 200)}. Retry #${retryNo} in ${Math.round(waitMs / 1000)}s.`)); } catch (e) { console.error("[spirit.bio.organs/kernel.heart/heart.ts] " + ((e as any)?.message || e)); }
       }, waitMs);
       transition({ kind: "error-backoff", retryTimer });
       return;
@@ -939,8 +946,9 @@ export default function (pi: ExtensionAPI) {
 
     // API 恢复：上次还在退避 → 注入恢复通知
     if (errorBackoffMs() > 0) {
-      try { sendCustomMessage(pi, "continuous-error-retry", i18n("【系统自动】API 已恢复，继续工作。", "[auto] API recovered, continue working.")); } catch (e) { console.error("[spirit.bio.organs/kernel.heart/heart.ts] " + ((e as any)?.message || e)); }
+      try { sendCustomMessage(pi, "continuous-error-retry", i18n(`【系统自动】API 已恢复，继续工作（之前重试了 ${errorRetryCount} 次）。`, `[auto] API recovered, continue working (after ${errorRetryCount} retries).`)); } catch (e) { console.error("[spirit.bio.organs/kernel.heart/heart.ts] " + ((e as any)?.message || e)); }
     }
+    errorRetryCount = 0;
     setErrorBackoffMs(0);
 
     // ── Social pending：任何回合结束都 drain（ISSUE 125，2026-09-04）──
