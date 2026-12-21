@@ -424,8 +424,8 @@ const FRONTEND_TOOL_RENDERERS = {
       return renderToolCall.label(theme, "Eyes", `${a} ${detail}`);
     },
     renderResult(result, _opts, theme, ctx) {
-      // 2026-12-20（用户）：Eyes 成功（绿点）时下面不显示 ⎿ 内容（同 Studio 连接器）；出错仍显示。
-      if (!(ctx?.isError || result?.isError)) return renderMessage.silent();
+      // 2026-12-20（用户）：Eyes native 成功（绿点）时下面不显示 ⎿ 内容（同 Studio 连接器）；ocr / ax 照常显示。
+      if (_opts?.args?.action === "native" && !(ctx?.isError || result?.isError)) return renderMessage.silent();
       return renderMessage.output(theme, ctx, getResultContent(result));
     },
   },
