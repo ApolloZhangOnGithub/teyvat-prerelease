@@ -429,7 +429,7 @@ export class StatusBar {
     const label = waitForUser ? "Waiting for user..." : "Waiting...";
     const monPart = monTitle ? " " + theme.fg("dim", monTitle) : "";
     if (parts.length > 0) {
-      const detail = theme.fg(def.color, parts.join(" · "));
+      const detail = parts.join(" · "); // 2026-12-20（用户）：括号里的内容用默认前景色，只有前面的 snow + label 用彩色（同 Working 行）
       this._spinner(theme.fg(def.color, (globalThis.__genshinSYM?.snow || "*")) + " " + theme.fg(def.color, label) + " (" + detail + ")" + monPart);
     } else {
       this._spinner(theme.fg(def.color, (globalThis.__genshinSYM?.snow || "*")) + " " + theme.fg(def.color, label) + monPart);
