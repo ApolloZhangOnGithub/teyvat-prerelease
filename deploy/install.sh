@@ -351,13 +351,13 @@ else
   echo -e "  ${DIM}installing pi@$PIN...${R}"
   mkdir -p "$RUNTIME"
   [ -f "$RUNTIME/package.json" ] || echo '{"private":true}' > "$RUNTIME/package.json"
-  ( cd "$RUNTIME" && npm install "@earendil-works/pi-coding-agent@$PIN" 2>&1 | tail -3 )
+  ( cd "$RUNTIME" && npm install "@earendil-works/pi-coding-agent@$PIN" $_NPM_REGISTRY 2>&1 | tail -3 )
   # 2026-08-20：pi 代码用了 cli-highlight（语法高亮）但 package.json 未声明依赖（pi 的依赖声明 bug）→
   # 部署时显式安装，否则 interactive-mode.js:81 import 失败（高亮静默失效 + Cannot find package 错误）
-  ( cd "$RUNTIME" && npm install cli-highlight 2>&1 | tail -1 )
+  ( cd "$RUNTIME" && npm install cli-highlight $_NPM_REGISTRY 2>&1 | tail -1 )
   # 2026-09-14：teyvat 扩展新增依赖（/copy 富文本剪贴板的 markdown→HTML）——
   # A.core package.json 已声明（tsc/门禁用），运行时解析走 NODE_PATH=runtime/node_modules，这里同步装
-  ( cd "$RUNTIME" && npm install marked 2>&1 | tail -1 )
+  ( cd "$RUNTIME" && npm install marked $_NPM_REGISTRY 2>&1 | tail -1 )
   ok "runtime pi@$PIN"
 fi
 
@@ -371,7 +371,7 @@ for dep in pi-ai pi-agent-core pi-tui; do
   DEP_VER=$(node -e "try{console.log(require('$RUNTIME/node_modules/@earendil-works/$dep/package.json').version)}catch {}" 2>/dev/null)
   if [ "$DEP_VER" != "$PIN" ]; then
     echo -e "  ${DIM}aligning $dep@$PIN (was ${DEP_VER:-none})...${R}"
-    ( cd "$RUNTIME" && npm install "@earendil-works/$dep@$PIN" 2>&1 | tail -1 )
+    ( cd "$RUNTIME" && npm install "@earendil-works/$dep@$PIN" $_NPM_REGISTRY 2>&1 | tail -1 )
     DEP_VER=$(node -e "try{console.log(require('$RUNTIME/node_modules/@earendil-works/$dep/package.json').version)}catch {}" 2>/dev/null)
   fi
   [ "$DEP_VER" = "$PIN" ] && ok "runtime $dep@$PIN" || warn "$dep version drift: ${DEP_VER:-none} (want $PIN)"
@@ -765,7 +765,7 @@ fi
 # extensions node_modules：pi-coding-agent 的嵌套 node_modules 有 pi-tui/pi-ai 完整依赖，
 # 顶层 runtime/node_modules 有 pi-coding-agent 本身和 @sinclair/typebox。
 # 合并两层到 extensions，避免 pi-tui 双实例（双实例 = kitty protocol 状态不共享 = 乱码）。
-[ -d "$RUNTIME/node_modules/@sinclair/typebox" ] || ( cd "$RUNTIME" && npm install @sinclair/typebox --silent 2>&1 | tail -1 )
+[ -d "$RUNTIME/node_modules/@sinclair/typebox" ] || ( cd "$RUNTIME" && npm install @sinclair/typebox --silent $_NPM_REGISTRY 2>&1 | tail -1 )
 # 2026-09-22（不删原则）：不再清空本目录——用 ln -sfn 就地（重）建链接即可（已有链接被原子替换）。
 mkdir -p "$_EXT_NEW/node_modules"
 # 先链顶层（pi-coding-agent, @sinclair/typebox, @mariozechner 等）
