@@ -37,7 +37,9 @@ const LOG_FILE = path.join(LOG_DIR, "daemon.log");
 const KNOWN_FILE = path.join(RTC, "daemon-sessions.json");
 
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
-const MAX_LINE_BYTES = 16 * 1024 * 1024;
+// 2026-12-21（debug-01，ISSUE 294）：16MB 太小——get_messages 返回全量 session（带 67 张图 → 20MB+）被丢 →
+// attach TUI 等 get_messages 15s 超时/空白（daemon.log 里 child line overflow）。抬到 128MB。
+const MAX_LINE_BYTES = 128 * 1024 * 1024;
 const EXIT_FULL_REBOOT = 42;
 const SID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -167,23 +169,27 @@ function sendJson(conn, obj) {
 
 function makeLineReader(onLine, onOverflow) {
   let buf = "";
+  let skipUntilNl = false; // 2026-12-21（ISSUE 294）：超长行进入「丢到下一换行」态——原来 buf="" 会把同一行的剩余片段当成新行
   return (chunk) => {
     buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    if (buf.length > MAX_LINE_BYTES) {
-      buf = "";
-      if (onOverflow) onOverflow();
-      return;
-    }
     let i;
     while ((i = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, i).trim();
+      const rawLine = buf.slice(0, i);
       buf = buf.slice(i + 1);
+      if (skipUntilNl) { skipUntilNl = false; continue; } // 这条是超长行的尾巴 → 丢
+      if (rawLine.length > MAX_LINE_BYTES) { if (onOverflow) onOverflow(); continue; }
+      const line = rawLine.trim();
       if (!line) continue;
       try {
         onLine(line);
       } catch (e) {
         log("line handler error: " + ((e && e.stack) || e));
       }
+    }
+    if (buf.length > MAX_LINE_BYTES) {
+      buf = "";
+      skipUntilNl = true;
+      if (onOverflow) onOverflow();
     }
   };
 }
