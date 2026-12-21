@@ -2996,6 +2996,15 @@ export class InteractiveMode {
                 this.ui.requestRender();
                 break;
             }
+            case "daemon_error": {
+                // 2026-12-21（debug-01）：daemon 连接断开/重连失败 —— 之前完全静默（TUI 还在、输入却发不出去，用户以为「打不出字」）。
+                // 现在给可见状态提示；_reconnect 成功后 session_ready{reconnected:true} 会再提示「已重连」。
+                if (this.statusBar?.setMessage) this.statusBar.setMessage(`daemon ${event.error || "连接断开"} — 重连中…`);
+                this.showStatus(`⚠ daemon 连接断开（${event.error || "unknown"}）— 正在重连…`);
+                this.footer.invalidate();
+                this.ui.requestRender();
+                break;
+            }
             case "session_restarting": {
                 if (this.statusBar?.setMessage) this.statusBar.setMessage("Agent restarting...");
                 this.footer.invalidate();
@@ -3004,6 +3013,7 @@ export class InteractiveMode {
             }
             case "session_ready": {
                 this.rebuildChatFromMessages();
+                if (event.reconnected) this.showStatus("✓ 已重连 daemon（快照已重新拉取）");
                 if (this.statusBar?.transition) this.statusBar.transition(globalThis.__genshinHeartState || "working");
                 this.footer.invalidate();
                 this.ui.requestRender();
