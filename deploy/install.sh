@@ -40,6 +40,13 @@ _TV_ARCH=$(uname -m)
 case "$_TV_ARCH" in x86_64|amd64) _NODE_ARCH=x64 ;; arm64|aarch64) _NODE_ARCH=arm64 ;; *) _NODE_ARCH=x64 ;; esac
 _TV_NODE_VER="${NODE_VERSION:-24.21.0}"
 
+# 镜像源 fallback（官方源失败时自动切换；可通过环境变量覆盖）
+_NODE_DIST="${NODE_DIST_MIRROR:-https://nodejs.org/dist}"
+_NPM_REGISTRY="${NPM_REGISTRY_MIRROR:-}"
+_PYPI_MIRROR="${PYPI_MIRROR:--i https://pypi.tuna.tsinghua.edu.cn/simple}"
+_PIP_INSTALL() { pip3 install "$@" $_PYPI_MIRROR 2>&1 | tail -2; }
+_PIP_INSTALL_USER() { pip3 install --user "$@" $_PYPI_MIRROR 2>&1 | tail -2; }
+
 # teyvat 自有工具链目录（node/bun 缺了装这里，不污染系统）
 TOOLCHAIN="$HOME/.local/lib/teyvat/toolchain"
 mkdir -p "$TOOLCHAIN/bin"
@@ -64,7 +71,11 @@ _install_node() {
   local _os=""; case "$_TV_OS" in Darwin) _os=darwin ;; *) _os=linux ;; esac
   local _dist="node-v${_TV_NODE_VER}-${_os}-${_NODE_ARCH}"
   echo "  …安装 node ${_TV_NODE_VER}（官方 tarball → $TOOLCHAIN）"
-  curl -fsSL "https://nodejs.org/dist/v${_TV_NODE_VER}/${_dist}.tar.xz" | tar -xJ -C "$TOOLCHAIN" || { warn "node 下载/解压失败"; return 1; }
+  curl -fsSL "${_NODE_DIST}/v${_TV_NODE_VER}/${_dist}.tar.xz" | tar -xJ -C "$TOOLCHAIN" || {
+    warn "node 官方源下载失败，尝试镜像（${_NODE_DIST}）..."
+    _NODE_DIST="${NODE_DIST_MIRROR:-https://npmmirror.com/mirrors/node}"
+    curl -fsSL "${_NODE_DIST}/v${_TV_NODE_VER}/${_dist}.tar.xz" | tar -xJ -C "$TOOLCHAIN" || { warn "node 镜像下载也失败"; return 1; }
+  }
   ln -sfn "$TOOLCHAIN/$_dist/bin/node" "$TOOLCHAIN/bin/node"
   ln -sfn "$TOOLCHAIN/$_dist/bin/npm"  "$TOOLCHAIN/bin/npm"
   ln -sfn "$TOOLCHAIN/$_dist/bin/npx"  "$TOOLCHAIN/bin/npx"
@@ -72,12 +83,33 @@ _install_node() {
   ok "node ${_TV_NODE_VER} 已装到 $TOOLCHAIN/bin"
 }
 
-# 自动装 bun（bun.sh 官方脚本 → ~/.bun）
+# 自动装 bun（bun.sh 官方脚本 → ~/.bun，失败后 fallback npm/GitHub）
 _install_bun() {
   echo "  …安装 bun（官方脚本 → ~/.bun）"
-  curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1 || { warn "bun 安装失败（网络？）"; return 1; }
-  export PATH="$HOME/.bun/bin:$PATH"
-  ok "bun 已装到 ~/.bun/bin"
+  curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1 && {
+    export PATH="$HOME/.bun/bin:$PATH"
+    ok "bun 已装到 ~/.bun/bin"
+    return 0
+  }
+  warn "bun 官方脚本失败，尝试 npm install..."
+  if command -v npm >/dev/null 2>&1; then
+    npm install -g bun $_NPM_REGISTRY >/dev/null 2>&1 && {
+      export PATH="$HOME/.bun/bin:$PATH"
+      ok "bun 已通过 npm 安装"
+      return 0
+    }
+  fi
+  warn "bun npm 安装也失败，尝试 GitHub release..."
+  local _bun_url="https://github.com/oven-sh/bun/releases/latest/download/bun-linux-${_NODE_ARCH}.zip"
+  local _bun_zip="/tmp/bun-${_NODE_ARCH}.zip"
+  curl -fsSL "$_bun_url" -o "$_bun_zip" && unzip -qo "$_bun_zip" -d "$TOOLCHAIN/bin/" 2>/dev/null && rm -f "$_bun_zip" && {
+    mv "$TOOLCHAIN/bin/bun-linux-${_NODE_ARCH}" "$TOOLCHAIN/bin/bun" 2>/dev/null || true
+    chmod +x "$TOOLCHAIN/bin/bun"
+    export PATH="$TOOLCHAIN/bin:$PATH"
+    command -v bun >/dev/null 2>&1 && { ok "bun 已通过 GitHub release 安装"; return 0; }
+  }
+  warn "bun 安装失败（网络？）— 手动: npm install -g bun"
+  return 1
 }
 
 # curl 是下面 node/bun 安装器的前提
@@ -138,7 +170,7 @@ _check_opt curl      "同步服务和隧道检测需要 curl"
 # typescript（2026-09-13 用户：全局 tsc 默认装——agent 编辑代码时的 npx tsc 语法检查依赖；缺了 npx 会拉到 npm 同名假包打“This is not the tsc command”）
 if ! command -v tsc >/dev/null 2>&1; then
   if command -v npm >/dev/null 2>&1; then
-    npm install -g typescript 2>&1 | tail -1
+    npm install -g typescript $_NPM_REGISTRY 2>&1 | tail -1
     command -v tsc >/dev/null 2>&1 && echo "    ✓ typescript 已自动安装 (tsc 语法检查)" || warn "typescript 自动安装失败 — 手动: npm install -g typescript"
   fi
 fi
@@ -150,7 +182,7 @@ if command -v python3 >/dev/null 2>&1; then
   else
     warn "未找到 trafilatura — web fetch 正文过滤(auto)不可用，尝试自动安装..."
     if command -v pip3 >/dev/null 2>&1; then
-      if [ "$(id -u)" = "0" ]; then pip3 install trafilatura 2>&1 | tail -2; else pip3 install --user trafilatura 2>&1 | tail -2; fi
+      if [ "$(id -u)" = "0" ]; then _PIP_INSTALL trafilatura; else _PIP_INSTALL_USER trafilatura; fi
     fi
     if python3 -c "import trafilatura" >/dev/null 2>&1; then ok "trafilatura 已自动安装 (正文提取)"; else warn "trafilatura 自动安装失败 — web fetch 将 fallback（手动: pip3 install trafilatura）"; DEP_WARN=1; fi
   fi
@@ -233,9 +265,8 @@ if [ "$(uname)" != "Darwin" ] && command -v python3 >/dev/null 2>&1; then
     ok "rapidocr (Linux OCR 引擎)"
   else
     warn "未找到 rapidocr — Linux OCR (eyes ocr) 不可用，尝试自动安装..."
-    _RAPIDOCR_INSTALL="pip3 install rapidocr_onnxruntime onnxruntime pillow"
     if command -v pip3 >/dev/null 2>&1; then
-      if [ "$(id -u)" = "0" ]; then $_RAPIDOCR_INSTALL 2>&1 | tail -2; else $_RAPIDOCR_INSTALL --user 2>&1 | tail -2; fi
+      if [ "$(id -u)" = "0" ]; then _PIP_INSTALL rapidocr_onnxruntime onnxruntime pillow; else _PIP_INSTALL_USER rapidocr_onnxruntime onnxruntime pillow; fi
     fi
     if python3 -c "import rapidocr_onnxruntime" >/dev/null 2>&1; then ok "rapidocr 已自动安装 (Linux OCR)"; else warn "rapidocr 自动安装失败 — eyes ocr 在 Linux 不可用（手动: pip3 install rapidocr_onnxruntime onnxruntime pillow）"; DEP_WARN=1; fi
   fi
@@ -252,7 +283,7 @@ if command -v python3 >/dev/null 2>&1; then
   if [ -n "$_OFFICE_MISS" ]; then
     warn "未找到 office 读取包:$_OFFICE_MISS — 自动安装..."
     if command -v pip3 >/dev/null 2>&1; then
-      if [ "$(id -u)" = "0" ]; then pip3 install python-docx python-pptx openpyxl PyMuPDF xlrd 2>&1 | tail -2; else pip3 install --user python-docx python-pptx openpyxl PyMuPDF xlrd 2>&1 | tail -2; fi
+      if [ "$(id -u)" = "0" ]; then _PIP_INSTALL python-docx python-pptx openpyxl PyMuPDF xlrd; else _PIP_INSTALL_USER python-docx python-pptx openpyxl PyMuPDF xlrd; fi
     fi
     _OFFICE_MISS2=""
     for dep in $OFFICE_PYDEPS; do
