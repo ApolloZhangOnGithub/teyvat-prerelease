@@ -688,7 +688,8 @@ if [ "$MODE" = "mobile" ] && { [ "$NAME" = "god" ] || [ "$NAME" = "g" ]; }; then
 fi
 
 # 阻止非法名字（纯数字走序号路径，不在这里拦；分组编号 1o/1f/1b/1a 及兼容 f1/o1 走分组路由，也不拦；org 模式有自己的验证）
-if [ -n "$NAME" ] && [ "$MODE" != "org" ] && [ "$MODE" != "note" ] && [ "$MODE" != "note" ] && [[ ! "$NAME" =~ ^[0-9]+$ ]] && [[ ! "$NAME" =~ ^([0-9]+[ofba]|[ofba][0-9]+)$ ]]; then
+# 2026-12-20（用户：social call 激活失败「genshin bg 未拉起」）：8 位 hex 的 agent sid（如 6395131c）也被当名字校验拦了（名字必须字母开头）——bg/attach 等命令本来就接受 sid，放行
+if [ -n "$NAME" ] && [ "$MODE" != "org" ] && [ "$MODE" != "note" ] && [ "$MODE" != "note" ] && [[ ! "$NAME" =~ ^[0-9]+$ ]] && [[ ! "$NAME" =~ ^([0-9]+[ofba]|[ofba][0-9]+)$ ]] && [[ ! "$NAME" =~ ^[0-9a-f]{8}$ ]]; then
   if [ "${NAME:0:1}" = "-" ]; then
     echo "$(_l "Error: 未知选项 '$NAME'。用 genshin -h 查看用法。" "Error: unknown option '$NAME'. Use genshin -h for usage.")"
     exit 1
