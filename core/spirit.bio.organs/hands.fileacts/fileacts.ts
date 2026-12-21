@@ -778,7 +778,10 @@ export default function (pi: ExtensionAPI) {
           const { execFile } = await import("node:child_process");
           const [bin, baseArgs] = checkerSpec;
           const st = await new Promise<{ code: number | null; err: string; enoent?: boolean }>((resolveCheck) => {
-            execFile(bin, [...baseArgs, filePath], { encoding: "utf8", timeout: 10000 }, (err: any, _stdout: any, stderr: any) => {
+            // 2026-12-21（debug-01，ISSUE 293）：execFile 默认 maxBuffer=1MB——bun build --no-bundle 会把整份文件打到 stdout，
+            // 22k 行/1.5MB 的 live.js 一编辑就 "stdout maxBuffer length exceeded" → 被当语法错误（dev-01 实测连续误报）。
+            // 抬到 64MB（输出只是拿来看错误）。
+            execFile(bin, [...baseArgs, filePath], { encoding: "utf8", timeout: 10000, maxBuffer: 64 * 1024 * 1024 }, (err: any, _stdout: any, stderr: any) => {
               resolveCheck({
                 code: err?.code === "ENOENT" ? 127 : (typeof err?.code === "number" ? err.code : (err ? 1 : 0)),
                 err: ((err?.stdout || stderr || err?.message || "") as any).toString(),
