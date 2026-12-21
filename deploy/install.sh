@@ -11,6 +11,15 @@ warn() { echo -e "  ${YLW}WARN${R}  $1"; }
 err()  { echo -e "  ${RED}ERROR${R}  $1"; exit 1; }
 quiet_cp() { cp "$1" "$2" 2>/dev/null; }
 
+# 2026-12-20（用户定稿）：阶段计时——install 卡住时看得见卡在哪一段、卡了多久
+_TV_T0=$(date +%s); _TV_STAGE_T0=$_TV_T0
+_tv_fmt() { local s=$1; if [ "$s" -ge 60 ]; then echo "$((s/60))m$((s%60))s"; else echo "${s}s"; fi; }
+stage_done() {
+  local now d tot; now=$(date +%s); d=$((now - _TV_STAGE_T0)); tot=$((now - _TV_T0))
+  echo -e "  ${DIM}⏱ $1: $(_tv_fmt $d)（累计 $(_tv_fmt $tot)）${R}"
+  _TV_STAGE_T0=$now
+}
+
 # ── 定位源码 ──
 # ⚠️ 2026-09-07 错误警示（LESSON 067）：wsl-compatibility-researcher-01 曾在此新增
 #   "elif [ -d "$PKG_ROOT/deploy" ]" 分支（适配其擅自把 C.deploy 迁到 A.core/deploy/ 的结构）。
@@ -335,6 +344,7 @@ if [ "$(uname)" = "Linux" ]; then
 fi
 
 [ "$DEP_WARN" = "0" ] && ok "所有可选依赖就绪" || warn "部分可选依赖缺失（上面的功能将不可用，其余功能正常）"
+stage_done "0. 系统依赖检查/安装"
 echo ""
 
 # ── 1. runtime ──
@@ -360,6 +370,7 @@ else
   ( cd "$RUNTIME" && npm install marked $_NPM_REGISTRY 2>&1 | tail -1 )
   ok "runtime pi@$PIN"
 fi
+stage_done "1. runtime pi@$PIN"
 
 [ ! -f "$PI_DIST/core/tools/bash.js" ] && err "runtime broken"
 node -e "const f='$PI_PKG/package.json',p=JSON.parse(require('fs').readFileSync(f,'utf8'));if(p.piConfig?.name!=='genshin'){p.piConfig=p.piConfig||{};p.piConfig.name='genshin';require('fs').writeFileSync(f,JSON.stringify(p,null,'\t'))}" 2>/dev/null
@@ -370,12 +381,24 @@ node -e "const f='$PI_PKG/package.json',p=JSON.parse(require('fs').readFileSync(
 for dep in pi-ai pi-agent-core pi-tui; do
   DEP_VER=$(node -e "try{console.log(require('$RUNTIME/node_modules/@earendil-works/$dep/package.json').version)}catch {}" 2>/dev/null)
   if [ "$DEP_VER" != "$PIN" ]; then
-    echo -e "  ${DIM}aligning $dep@$PIN (was ${DEP_VER:-none})...${R}"
-    ( cd "$RUNTIME" && npm install "@earendil-works/$dep@$PIN" $_NPM_REGISTRY 2>&1 | tail -1 )
+    # 2026-12-20（用户报：服务器上卡在 `aligning pi-ai@0.80.7 (was none)...` 不动）
+    # pi-coding-agent@PIN 自带嵌套同名依赖（同版本）→ 本地拷一份即可，不必联网 npm install（慢网必卡）
+    DEP_NESTED="$PI_PKG/node_modules/@earendil-works/$dep"
+    NESTED_VER=$(node -e "try{console.log(require('$DEP_NESTED/package.json').version)}catch {}" 2>/dev/null)
+    if [ "$NESTED_VER" = "$PIN" ] && [ ! -e "$RUNTIME/node_modules/@earendil-works/$dep" ]; then
+      echo -e "  ${DIM}aligning $dep@$PIN (was ${DEP_VER:-none}) ← 用 pi-coding-agent 嵌套副本（免联网）...${R}"
+      cp -R "$DEP_NESTED" "$RUNTIME/node_modules/@earendil-works/$dep" 2>/dev/null || true
+      DEP_VER=$(node -e "try{console.log(require('$RUNTIME/node_modules/@earendil-works/$dep/package.json').version)}catch {}" 2>/dev/null)
+    fi
+  fi
+  if [ "$DEP_VER" != "$PIN" ]; then
+    echo -e "  ${DIM}aligning $dep@$PIN (was ${DEP_VER:-none})... npm install（联网，可能 30s~2min）${R}"
+    ( cd "$RUNTIME" && npm install "@earendil-works/$dep@$PIN" --no-audit --no-fund --loglevel=error $_NPM_REGISTRY 2>&1 | tail -1 )
     DEP_VER=$(node -e "try{console.log(require('$RUNTIME/node_modules/@earendil-works/$dep/package.json').version)}catch {}" 2>/dev/null)
   fi
   [ "$DEP_VER" = "$PIN" ] && ok "runtime $dep@$PIN" || warn "$dep version drift: ${DEP_VER:-none} (want $PIN)"
 done
+stage_done "1b. pi-ai/pi-agent-core/pi-tui 对齐"
 
 # ── 2026-09-24：model list 用最新模型目录（pi-models 独立于 PIN——0.87.1 的 models 目录，PIN 仍 0.80.7）──
 # 只换 models.generated.js + providers/*.models.js（模型清单），不动 pi-ai 的 API（避免升级 PIN 的 override 不兼容风险）。
@@ -581,6 +604,7 @@ done
 [ "$AI_APPLIED" = "1" ] || warn "pi-ai overrides not applied (no pi-ai@$PIN found — check alignment / rebase golden)"
 
 [ "$LINK_FAIL" = "1" ] && err "pi-ai overrides 部署失败（上面有 COPY FAIL）" || ok "runtime overrides (atomic staged)"
+stage_done "2-3. drift 检查 + overrides 原子部署"
 
 # ── 4. genshin agent directory ──
 PAIMON_AGENT="$HOME/.teyvat"
@@ -781,6 +805,7 @@ fi
 # 这一步之前的任何失败都不会碰固定路径：线上始终是完整的旧版本，不是半成品。
 ln -sfn "$(basename "$_EXT_NEW")" "$_EXT_LINK" 2>/dev/null || err "extensions symlink 换向失败: $_EXT_LINK"
 ok "extensions 已原子换向 → $(basename "$_EXT_NEW")（双槽轮换；回滚=把链接指回另一个槽）"
+stage_done "4. extensions 部署（rsync + node_modules + 换向）"
 # 不清理任何旧目录：两槽轮换天然把磁盘丁在 2 份（本次写入的槽，正是下一个部署要覆盖的那个）
 if [ -d "$PI_NESTED/pi-ai" ]; then
   ln -sfn "$PI_NESTED/pi-ai" "$PAIMON_EXT/teyvat/node_modules/@earendil-works/pi-ai" 2>/dev/null
@@ -886,6 +911,7 @@ if [ -n "$EXT_DIR" ] && [ -f "$EXT_DIR/package.json" ]; then
     [ -e "$EXT_DIR/node_modules/@mariozechner/pi-coding-agent" ] || { mkdir -p "$EXT_DIR/node_modules/@mariozechner" 2>/dev/null; ln -sfn "$RUNTIME/node_modules/@mariozechner/pi-coding-agent" "$EXT_DIR/node_modules/@mariozechner/pi-coding-agent" 2>/dev/null; }
   fi
 fi
+stage_done "5. launcher / CLI / npm 依赖"
 
 # ── 6. shell completion ──
 # 源文件不存在时【不得】往 rc 追加 source 行——否则 .zshrc 会一代代堆积指向空气的行
@@ -926,6 +952,7 @@ if [ "$(uname)" = "Darwin" ]; then
     fi
   fi
 fi
+stage_done "6. completion + terminal scrollback"
 
 # ── 7. migration (one-time, silent unless triggered) ──
 GLOBAL_PI_DIST=""
@@ -968,6 +995,7 @@ if [ -n "$PAIMON_VER" ]; then
     ok "version $PAIMON_VER ($CHANNEL, pi@$PIN)"
   fi
 fi
+stage_done "7. migration + version"
 
 # ── 8. 部署完整性验证 ──
 # 不靠 quiet_cp 的返回值——直接检查目标文件是否存在
@@ -1150,6 +1178,7 @@ for f in $(find "$PI_DIST" "$PI_TUI_DIST" ${PI_TUI_HOISTED_DIST:+"$PI_TUI_HOISTE
   printf '%s\t%s\n' "$h" "$f" >> "$MANIFEST"
 done
 
-echo -e "  ${GRN}done${R}""  Teyvat@$PIN"
+stage_done "8. 部署完整性验证"
+echo -e "  ${GRN}done${R}""  Teyvat@$PIN  ${DIM}（安装总耗时 $(_tv_fmt $(( $(date +%s) - _TV_T0 )))）${R}"
 echo -e "  ${YEL}WARN 程序没有热加载，需要重启后检查变更${R}"
 echo ""

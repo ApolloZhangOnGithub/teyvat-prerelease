@@ -4,7 +4,17 @@
 # 2026-09-09 房东定稿：所有依赖自动装 + 并行 + 动画（不串行不干等）
 set -e
 B='\033[1m'; D='\033[90m'; CY='\033[36m'; GRN='\033[32m'; Y='\033[33m'; RED='\033[31m'; R='\033[0m'
-step() { echo -e "\n  ${CY}${B}▸ $1${R}"; }
+step() {
+  # 2026-12-20（用户）：阶段计时——卡住时知道卡了多久
+  local now d tot; now=$(date +%s)
+  if [ -n "$_STEP_T0" ] && [ "$_STEP_T0" != "$_T0" ]; then
+    d=$((now - _STEP_T0)); tot=$((now - _T0))
+    echo -e "  ${D}⏱ 上一步耗时 ${d}s（累计 ${tot}s）${R}"
+  fi
+  _STEP_T0=$now
+  echo -e "\n  ${CY}${B}▸ $1${R}"
+}
+_T0=$(date +%s); _STEP_T0=$_T0
 ok()   { echo -e "  ${GRN}✓${R} $1"; }
 err()  { echo -e "  ${RED}✗${R} $1"; exit 1; }
 
