@@ -963,12 +963,30 @@ export default function (pi: ExtensionAPI) {
       let shownLines = truncation?.outputLines;
       if (!shownLines) {
         const raw = (event as any)?.content?.[0]?.text || "";
-        shownLines = raw.split("\n").length;
+        // 2026-12-21（debug-01）：数「正文行」而不是 raw.split("\n").length——
+        // raw 尾部还挂着 teyvat 标注行 [result …]、pi 的 [N more lines in file. Use offset=… to continue.] 提示行、空行；
+        // 都算进去 → N 虚高 2~3（实测 offset=1025 limit=50 → 报 "Read  53 lines (lines 1025-1074)"，1 行=1 行的区间里只能是 50）。
+        const rawLines = raw.split("\n");
+        // 用字符串判断而不是带 \[ 的正则（C.deploy 的 check-execute-render 门禁 R1：尾标签正则只允许在 blocks_nongod.js）
+        const isTailMeta = (s: string) => {
+          const t = s.trim();
+          if (t === "") return true;
+          if (t.startsWith("[") && t.endsWith("]")) {
+            if (t.includes("more lines in file") && t.includes("to continue.")) return true;
+            if (t.startsWith("[result ")) return true;
+            const inner = t.slice(1);
+            if (inner.length > 2 && inner[2] === ":" && inner[0] >= "0" && inner[0] <= "9" && inner[1] >= "0" && inner[1] <= "9") return true; // [HH:MM:SS…] 时间戳
+          }
+          return false;
+        };
+        while (rawLines.length && isTailMeta(rawLines[rawLines.length - 1])) rawLines.pop();
+        shownLines = rawLines.length;
       }
       let lineInfo = `Read  ${shownLines} line${shownLines !== 1 ? "s" : ""}`;
       if (offset != null || limit != null) {
         const start = offset ?? 1;
-        const end = start + (limit ?? shownLines) - 1;
+        // 2026-12-21：end 按实际 shownLines 算（原来用 limit 推：limit 超过文件尾或字节截断时会虚报）
+        const end = start + shownLines - 1;
         lineInfo += ` (lines ${start}-${end}`;
         if (truncation?.totalLines) lineInfo += ` of ${truncation.totalLines}`;
         lineInfo += ")";
