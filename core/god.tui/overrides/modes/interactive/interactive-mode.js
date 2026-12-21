@@ -3406,7 +3406,21 @@ export class InteractiveMode {
             }
             return sessionEntryToContextMessages(entry);
         });
-        this.renderSessionItems(items, options);
+        // 2026-12-20（用户：402 系统暂停提示刷屏，要合并）：
+        //   连续多条 custom continuous-error-retry（402 死循环时堆了几十条，每条 request_id 不同）合成一条，注明合并了几条。
+        //   不影响其他消息；只在渲染层合并（session 数据不动）。
+        const mergedItems = [];
+        for (const item of items) {
+            const prev = mergedItems[mergedItems.length - 1];
+            const isRetry = isCustomSessionEntry(item) && item.customType === "continuous-error-retry";
+            const prevRetry = prev && isCustomSessionEntry(prev) && prev.customType === "continuous-error-retry";
+            if (isRetry && prevRetry) {
+                mergedItems[mergedItems.length - 1] = { ...prev, _mergedCount: (prev._mergedCount || 1) + 1 };
+                continue;
+            }
+            mergedItems.push(isRetry ? { ...item, _mergedCount: 1 } : item);
+        }
+        this.renderSessionItems(mergedItems, options);
     }
     /**
      * Show a transcript notice when a completed assistant message paid for a

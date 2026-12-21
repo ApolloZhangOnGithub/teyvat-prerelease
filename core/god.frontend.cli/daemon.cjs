@@ -290,6 +290,19 @@ function connectChild(s, attempt = 0) {
         log(`childConn closed (${s.sid})`);
         if (sessions.get(s.sid) === s && !s.restarting) {
           s.status = "exited";
+          // 2026-12-21（ISSUE 295）：adopted（daemon 重启后接管的老 worker，child=null）退出没有 child.on("exit") 事件 →
+          // 用 wake-restart nonce 判是不是 full-reboot；是就 respawn
+          if (s.adopted) {
+            let curNonce = "";
+            try { curNonce = fs.readFileSync(path.join(RTC, s.sid, "wake-restart"), "utf8").trim(); } catch (e) { /* no nonce */ }
+            if (curNonce && curNonce !== s.lastNonce) {
+              log(`adopted session ${s.sid} full-reboot (nonce=${curNonce}) → respawn`);
+              respawnSession(s, "wake-restart:" + curNonce);
+            } else {
+              sessions.delete(s.sid);
+              try { if (fs.existsSync(s.sock)) fs.unlinkSync(s.sock); } catch (e) { /* sock 已删 */ }
+            }
+          }
         }
       });
       resolve(true);
@@ -573,6 +586,12 @@ async function handleClientMessage(conn, line, st) {
     sendJson(conn, pong);
     return;
   }
+  if (type === "daemon_restart") {
+    // 2026-12-21（ISSUE 295）：平滑重启 —— 保留 worker（不 stopSession），spawn 一个 detached successor 接管
+    sendJson(conn, { id: msg.id, type: "response", command: "daemon_restart", success: true, data: { pid: process.pid } });
+    setTimeout(() => doDaemonRestart("client request"), 80);
+    return;
+  }
 
   // 其余命令：转发给 attach 的 session 子进程
   if (!st.sid) { sendJson(conn, { type: "error", error: "not attached (send {type:'attach',sid} first)" }); return; }
@@ -611,9 +630,14 @@ const server = net.createServer((conn) => {
   conn.on("error", (e) => log("conn error: " + ((e && e.message) || e)));
 });
 
-function cleanup() {
-  for (const s of [...sessions.values()]) {
-    try { stopSession(s); } catch (e) { log("cleanup stop failed: " + ((e && e.message) || e)); }
+function cleanup(opts) {
+  const keepWorkers = !!(opts && opts.keepWorkers);
+  if (!keepWorkers) {
+    for (const s of [...sessions.values()]) {
+      try { stopSession(s); } catch (e) { log("cleanup stop failed: " + ((e && e.message) || e)); }
+    }
+  } else {
+    log("cleanup: keep workers alive (restart) — " + sessions.size + " session(s)");
   }
   try { server.close(); } catch (e) { log("server close failed: " + ((e && e.message) || e)); }
   try { if (fs.existsSync(DAEMON_SOCK)) fs.unlinkSync(DAEMON_SOCK); } catch (e) { log("cleanup unlink sock failed: " + ((e && e.message) || e)); }
@@ -623,8 +647,67 @@ function cleanup() {
   } catch (e) { /* pid 已删或不属于自己 */ }
 }
 
+/** 2026-12-21（ISSUE 295）：平滑重启 —— spawn 一个 detached successor（等本进程死后接管），worker 不动（worker 本身独立进程） */
+function doDaemonRestart(reason) {
+  log(`daemon restart (${reason || "manual"}) → spawn successor + keep workers`);
+  try {
+    const succ = spawn(process.execPath, [__filename, "--successor", String(process.pid)], { detached: true, stdio: "ignore", env: process.env });
+    succ.unref();
+  } catch (e) { log("spawn successor failed: " + ((e && e.message) || e)); }
+  cleanup({ keepWorkers: true });
+  process.exit(0);
+}
+
+/** 2026-12-21（ISSUE 295）：启动时接管仍在跑的 worker（daemon 重启后 worker 不死，靠 agent.sock 重新接上） */
+function adoptRunningWorkers() {
+  let adopted = 0;
+  for (const k of known.values()) {
+    const sid = k.sid;
+    if (sessions.has(sid)) continue;
+    const sock = sockFor(sid);
+    if (!fs.existsSync(sock)) continue;
+    let pid = 0;
+    try { pid = parseInt(fs.readFileSync(pidFileFor(sid), "utf8").trim(), 10) || 0; } catch (e) { /* no main.pid */ }
+    if (!pid || !pidAlive(pid)) continue;
+    let lastNonce = "";
+    try { lastNonce = fs.readFileSync(path.join(RTC, sid, "wake-restart"), "utf8").trim(); } catch (e) { /* none */ }
+    const s = {
+      sid,
+      name: k.name || resolveName(sid),
+      cwd: k.cwd || os.homedir(),
+      sock,
+      // 假 child：老代码里多处用 s.child.pid / s.child.kill —— 用 pid + kill 封装顶替
+      child: { pid, exitCode: null, kill: (sig) => { try { process.kill(pid, sig); } catch (e) { log("adopted kill failed: " + ((e && e.message) || e)); } } },
+      childConn: null,
+      conns: new Set(),
+      createdAt: k.createdAt || Date.now(),
+      status: "starting",
+      restarting: false,
+      adopted: true,
+      lastNonce,
+    };
+    sessions.set(sid, s);
+    adopted++;
+    connectChild(s).then((ok) => {
+      if (ok) log(`adopted session ${sid} (${s.name}) pid=${pid}`);
+      else { sessions.delete(sid); log(`adopt failed ${sid}`); }
+    });
+  }
+  if (adopted) log(`adoptRunningWorkers: ${adopted} candidate(s)`);
+}
+
 process.on("SIGTERM", () => { log("daemon SIGTERM → cleanup"); cleanup(); process.exit(0); });
 process.on("SIGINT", () => { log("daemon SIGINT → cleanup"); cleanup(); process.exit(0); });
+
+// 2026-12-21（ISSUE 295）：successor 模式 —— 等旧 daemon 完全退出（pid 死）再接管（否则下面的“已活 daemon”守卫会 abort）
+if (process.argv.includes("--successor")) {
+  const _si = process.argv.indexOf("--successor");
+  const oldPid = Number(process.argv[_si + 1] || 0);
+  const _t0 = Date.now();
+  const _sab = new Int32Array(new SharedArrayBuffer(4));
+  while (pidAlive(oldPid) && Date.now() - _t0 < 15000) { try { Atomics.wait(_sab, 0, 0, 50); } catch (e) { break; } }
+  log(`successor: old daemon ${oldPid} gone (waited ${Date.now() - _t0}ms)`);
+}
 
 // 启动前防误杀活 daemon：若 DAEMON_PID 仍活且 daemon.sock 存在，拒绝覆盖
 try {
@@ -646,6 +729,8 @@ server.listen(DAEMON_SOCK, () => {
   try { fs.chmodSync(DAEMON_SOCK, 0o600); } catch (e) { log("chmod sock failed: " + ((e && e.message) || e)); }
   try { writeFileAtomic(DAEMON_PID, String(process.pid) + "\n"); } catch (e) { log("write pid failed: " + ((e && e.message) || e)); }
   log("daemon listening on " + DAEMON_SOCK + " pid=" + process.pid);
+  // 2026-12-21（ISSUE 295）：接管平滑重启后仍在跑的老 worker
+  adoptRunningWorkers();
 });
 server.on("error", (e) => {
   process.umask(prevUmask);

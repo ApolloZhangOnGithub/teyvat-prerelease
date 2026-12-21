@@ -154,7 +154,10 @@ export function registerMessageRenderers(pi: ExtensionAPI) {
     return _sysMsg(theme, (message.content ?? "").toString(), "error");
   });
   pi.registerMessageRenderer("continuous-error-retry", (message: any, _opts: any, theme: any) => {
-    return _sysMsg(theme, (message.content ?? "").toString(), "warning");
+    // 2026-12-20（用户：402 系统暂停提示刷屏）renderSessionEntries 把连续多条合成 1 条并带 _mergedCount
+    const n = Number((message as any)._mergedCount) || 1;
+    const _txt = (message.content ?? "").toString() + (n > 1 ? `\n（连续 ${n} 条同类提示，已合并）` : "");
+    return _sysMsg(theme, _txt, "warning");
   });
   // 2026-09-14（用户多次要求）：syntax-error 用黄色 system 提示块（同 warning 样式），不再走通用 fallback 菱形块
   pi.registerMessageRenderer("syntax-error", (message: any, _opts: any, theme: any) => {

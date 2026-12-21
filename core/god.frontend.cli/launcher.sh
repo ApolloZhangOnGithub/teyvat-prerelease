@@ -406,8 +406,29 @@ case "$NAME" in
           echo "$(_l "  teyvat daemon 未运行" "  teyvat daemon is not running")"
           exit 1
         fi;;
+      restart)
+        # 2026-12-21（用户定稿，ISSUE 295）：平滑重启 —— 保留 worker（dev-01/debug-01 不断）、daemon 自身换进程。
+        # 权限：目前只允许 dev-01(af5c5269) / debug-01(6395131c) 调用（PAIMON_AGENT_ID 白名单）。
+        case "${PAIMON_AGENT_ID:-}" in
+          af5c5269|6395131c) ;;
+          *)
+            echo "$(_l "  daemon restart 仅限 dev-01 / debug-01 调用（当前 PAIMON_AGENT_ID=${PAIMON_AGENT_ID:-无}）" "  daemon restart is restricted to dev-01 / debug-01 (PAIMON_AGENT_ID=${PAIMON_AGENT_ID:-none})")"
+            exit 1;;
+        esac
+        node --input-type=commonjs -e '
+          const net=require("net"), path=require("path"), os=require("os"), fs=require("fs");
+          const home=process.env.PAIMON_HOME||path.join(os.homedir(),".teyvat");
+          const sock=path.join(home,"RuntimeCache","daemon.sock");
+          if(!fs.existsSync(sock)){ console.error("  daemon 未运行"); process.exit(1); }
+          const c=net.connect(sock); let buf="";
+          c.on("connect",()=>{ c.write(JSON.stringify({id:"restart",type:"daemon_restart"})+"\n"); });
+          c.on("data",(d)=>{ buf+=d; const i=buf.indexOf("\n"); if(i<0) return; try{ const o=JSON.parse(buf.slice(0,i)); if(o.type==="response"){ console.log("  teyvat daemon 正在平滑重启（保留 worker）…"); try{c.end();}catch(e){} process.exit(o.success?0:1); } }catch(e){} });
+          c.on("error",(e)=>{ console.error("  daemon restart 失败: "+e.message); process.exit(1); });
+          setTimeout(()=>{ console.error("  daemon restart 超时"); process.exit(1); }, 5000);
+        '
+        exit $?;;
       *)
-        echo "  usage: genshin daemon start|stop|status"; exit 1;;
+        echo "  usage: genshin daemon start|stop|status|restart"; exit 1;;
     esac;;
   attach)
     # [2026-12-18] PROPOSAL 043 阶段 2：genshin attach <name|sid> [--text] [--create]

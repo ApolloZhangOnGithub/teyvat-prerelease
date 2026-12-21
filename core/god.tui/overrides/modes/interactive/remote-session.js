@@ -515,13 +515,54 @@ class RemoteSession {
   }
 
   _onClose() {
+    const wasAttached = this._attached;
     this._attached = false;
+    this._conn = null;
     this._notifyListeners({ type: "daemon_error", error: "daemon connection closed" });
     for (const [id, p] of this._pending) {
       clearTimeout(p.timer);
       p.reject(new Error("daemon disconnected"));
     }
     this._pending.clear();
+    // 2026-12-21（ISSUE 295）：daemon 平滑重启（worker 保留）→ 自动重连 + 重新 attach，TUI 不断
+    if (!this._isDisposed && wasAttached) this._reconnect(0);
+  }
+
+  /** 2026-12-21（ISSUE 295）：daemon 重启后的自动重连（attach create:true → 拿快照 → 通知 session_ready） */
+  _reconnect(attempt) {
+    if (this._isDisposed) return;
+    if (attempt > 60) { this._notifyListeners({ type: "daemon_error", error: "daemon reconnect gave up" }); return; }
+    const delay = Math.min(2000, 200 + attempt * 200);
+    setTimeout(() => {
+      if (this._isDisposed) return;
+      const conn = net.createConnection(this._sockPath);
+      let connected = false;
+      conn.setEncoding("utf8");
+      conn.on("connect", () => {
+        connected = true;
+        this._conn = conn;
+        this._buf = "";
+        this._onceAttached = async (success, data) => {
+          if (!success) { try { conn.destroy(); } catch (e) { /* ignore */ } this._reconnect(attempt + 1); return; }
+          this._attached = true;
+          try { await this._onAttached(data); } catch (e) { /* 降级：连接仍可用 */ }
+          this._notifyListeners({ type: "session_ready", sid: this._sid, reconnected: true });
+        };
+        this._send({ type: "attach", sid: this._sid, create: true, name: process.env.PAIMON_AGENT_NAME });
+      });
+      conn.on("data", (chunk) => {
+        this._buf += chunk;
+        let i;
+        while ((i = this._buf.indexOf("\n")) >= 0) {
+          const line = this._buf.slice(0, i).trim();
+          this._buf = this._buf.slice(i + 1);
+          if (!line) continue;
+          try { this._onLine(JSON.parse(line)); } catch (e) { /* ignore parse errors */ }
+        }
+      });
+      conn.on("error", () => { if (!connected) this._reconnect(attempt + 1); });
+      conn.on("close", () => { if (this._conn === conn) this._onClose(); });
+    }, delay);
   }
 
   _notifyListeners(event) {
