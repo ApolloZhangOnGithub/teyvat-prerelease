@@ -6,7 +6,7 @@
 
 import { Type } from "@sinclair/typebox";
 import { createReadToolDefinition } from "@earendil-works/pi-coding-agent";
-import { registerPaimonTool } from "#kernel_backbone";
+import { registerPaimonTool, raceToolToBackground } from "#kernel_backbone"; // 2026-12-30：raceToolToBackground（1s 没完转后台）
 import { renderToolCall, renderMessage, stripResultTokenMark } from "#tui_blockrender";
 import { i18n } from "#tui_localizations";
 import { readFile } from "node:fs/promises";
@@ -103,6 +103,9 @@ export default function registerReadTool(_pi: any): void {
       return renderMessage.output(t, ctx, [{ type: "text", text: head + more }]);
     },
     async execute(_id: any, params: any, signal: any, onUpdate: any, ctx: any) {
+      // 2026-12-30（用户 via good-agent-on-earth-01）：耗时工具 1 秒没完就转后台（同 execute 逻辑）——
+      // 大文件/office 解析超过 1s → 登记共享后台任务表 + 占位返回，完成后 outboxSend(interrupt) 推结果。
+      const pRead = (async () => {
       if (!params?.path) return { content: [{ type: "text", text: i18n("用法: read <路径> [offset=N] [limit=N]", "Usage: read <path> [offset=N] [limit=N]") }], isError: true };
       const ext = extOf(params.path);
       const kind = OFFICE_EXTS.get(ext);
@@ -128,6 +131,8 @@ export default function registerReadTool(_pi: any): void {
         } catch { /* 检测失败忽略，不影响 read */ }
       }
       return result;
+      })();
+      return await raceToolToBackground({ pi: _pi, tool: "read", label: `read ${params?.path ?? "?"}`, promise: pRead, format: (v: any) => v });
     },
   });
 }

@@ -10,7 +10,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readFile } from "node:fs/promises";
 import { Type } from "@sinclair/typebox";
-import { registerPaimonTool, resultContent } from "#kernel_backbone";
+import { registerPaimonTool, resultContent, raceToolToBackground } from "#kernel_backbone"; // 2026-12-30：raceToolToBackground（1s 没完转后台）
 import { renderToolCall, renderMessage } from "#tui_blockrender";
 import { i18n } from "#tui_localizations";
 // 2026-09-16（用户：vlm 禁用）：import { createVlmBackend } from "#vision_vlm";
@@ -172,12 +172,17 @@ export default function (pi: ExtensionAPI) {
         case "ocr": {
           // 2026-12-30（用户：eyes ocr 卡住 72s + interrupt 进不来）：把工具 4 参里的 signal 传下去 → 用户打断时 execFile 直接杀 OCR 子进程
           if (_signal?.aborted) return { content: [{ type: "text", text: i18n("Eyes ocr 已取消（被打断）", "Eyes ocr cancelled (aborted)") }], details: {}, isError: true };
-          if (p.mode === "structure") {
-            const r = await ocr.readStructure(p.path, { group: true, signal: _signal });
-            if ("error" in r) return { content: [{ type: "text", text: i18n(`OCR 失败: ${r.error}`, `OCR failed: ${r.error}`) }], details: {}, isError: true };
-            return formatOcrStructure(r);
-          }
-          return formatOcrText(await ocr.readText(p.path, { signal: _signal }));
+          // 2026-12-30（用户 via good-agent-on-earth-01）：所有耗时工具 1 秒没完就转后台（同 execute 逻辑）——
+          // 超过 1s 登记共享后台任务表 + 返回占位结果，OCR 完成后 outboxSend(interrupt) 推结果，不在 turn 里死等。
+          const pOcr = (async () => {
+            if (p.mode === "structure") {
+              const r = await ocr.readStructure(p.path, { group: true, signal: _signal });
+              if ("error" in r) return { content: [{ type: "text", text: i18n(`OCR 失败: ${r.error}`, `OCR failed: ${r.error}`) }], details: {}, isError: true };
+              return formatOcrStructure(r);
+            }
+            return formatOcrText(await ocr.readText(p.path, { signal: _signal }));
+          })();
+          return await raceToolToBackground({ pi, tool: "Eyes ocr", label: `eyes ocr ${p.path}${p.mode === "structure" ? " [structure]" : ""}`, promise: pOcr, format: (v: any) => v });
         }
         case "native": {
           // 2026-09-07 用户定稿：图片作为 image 块注入当前模型（模型看原图）。需当前为视觉模型，否则提示切换。/m
@@ -203,16 +208,20 @@ export default function (pi: ExtensionAPI) {
           if (!ax) {
             return { content: [{ type: "text", text: i18n("Eyes 的 ax 仅 macOS 可用（Windows 走 UIA、Linux 走 AT-SPI2，均未实现）。", "Eyes ax is macOS-only (Windows UIA / Linux AT-SPI2 not implemented).") }], details: {}, isError: true };
           }
-          const r = await ax.read({
-            app: p.app,
-            pid: p.pid,
-            depth: p.depth,
-            max: p.max,
-            roles: p.roles,
-            mode: p.mode === "text" ? "text" : "tree",
-          });
-          if ("error" in r) return { content: [{ type: "text", text: r.error }], details: {}, isError: true };
-          return formatAx(r);
+          const pAx = (async () => {
+            const r = await ax.read({
+              app: p.app,
+              pid: p.pid,
+              depth: p.depth,
+              max: p.max,
+              roles: p.roles,
+              mode: p.mode === "text" ? "text" : "tree",
+            });
+            if ("error" in r) return { content: [{ type: "text", text: r.error }], details: {}, isError: true };
+            return formatAx(r);
+          })();
+          // 2026-12-30：同 ocr —— 1s 没完转后台（AX 树遍历可能很慢）
+          return await raceToolToBackground({ pi, tool: "Eyes ax", label: `eyes ax ${p.app || (p.pid ? `pid ${p.pid}` : "frontmost")}`, promise: pAx, format: (v: any) => v });
         }
         default:
           return { content: [{ type: "text", text: i18n(`未知 action: ${action}。用 ocr（本地 OCR）| native（注入图给视觉模型）| ax（读活 app 的 UI 树，仅 macOS）。vlm 已禁用。`, `Unknown action: ${action}. Use ocr (local OCR) | native (inject image to a vision model) | ax (read a live app's UI tree, macOS only). vlm is disabled.`) }], details: {}, isError: true };

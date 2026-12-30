@@ -711,6 +711,97 @@ export function outboxSend(
   }
 }
 
+// ── 2026-12-30（用户 via good-agent-on-earth-01）：耗时工具统一「1 秒没完就转后台」──
+// 和 execute 同一套逻辑（Promise.race(1s) → 登记共享后台任务表 → outboxSend(interrupt) 推结果），
+// 但抽成这一份公共 helper，供所有工具 execute 调用（原来是 executes.ts / webacts.ts 各自本地实现）。
+//   用法：const r = await raceToolToBackground({ pi, tool: "Eyes ocr", label, promise, format });
+//   1s 内完成 → 原样返回结果（行为不变）；超过 1s → 返回占位结果、转后台，完成时推 interrupt。
+// 相关：statebar 读 __genshinBgCount（registerBackgroundTask 维护），@ 查询读同一张 running 表。
+export const TOOL_BG_THRESHOLD_MS = 1000;
+export const TOOL_BG_HARD_TIMEOUT_MS = 180000;
+
+/** 后台任务登记（动态 import executes 以避免 backbone↔executes 静态循环依赖） */
+async function _bgToolRegister(label: string, title: string): Promise<number> {
+  try {
+    const m: any = await import("../hands.executes/executes.ts");
+    if (typeof m.registerBackgroundTask !== "function") return -1;
+    return m.registerBackgroundTask({ command: label, title, abort: new AbortController(), startTime: Date.now(), killedByUser: false, context: "", accum: "", type: "tool" });
+  } catch (e: any) {
+    console.error("[spirit.bio.organs/kernel.backbone/backbone.ts] bg register: " + (e?.message || e));
+    return -1;
+  }
+}
+async function _bgToolUnregister(id: number): Promise<boolean> {
+  if (id < 0) return true;
+  try {
+    const m: any = await import("../hands.executes/executes.ts");
+    if (typeof m.unregisterBackgroundTask !== "function") return true;
+    return m.unregisterBackgroundTask(id);
+  } catch (e: any) {
+    console.error("[spirit.bio.organs/kernel.backbone/backbone.ts] bg unregister: " + (e?.message || e));
+    return true;
+  }
+}
+
+export async function raceToolToBackground<T>(opts: {
+  pi: ExtensionAPI;
+  tool: string;      // 工具显示名（通知标题 / 后台任务 title），如 "Eyes ocr"
+  label: string;     // 后台记录里的 command 文本，如 "eyes ocr /tmp/x.png"
+  promise: Promise<T>;
+  format: (v: T) => { content: any[]; details?: any; isError?: boolean };
+  thresholdMs?: number;
+  hardTimeoutMs?: number;
+}): Promise<{ content: any[]; details?: any; isError?: boolean }> {
+  const TH = opts.thresholdMs ?? TOOL_BG_THRESHOLD_MS;
+  const HARD = opts.hardTimeoutMs ?? TOOL_BG_HARD_TIMEOUT_MS;
+  const startTime = Date.now();
+  // reject 统一折成 {ok:false, err}，不在 race 里裸抛
+  const safe = opts.promise.then(
+    (v) => ({ ok: true as const, v }),
+    (e: any) => ({ ok: false as const, err: e?.message ?? String(e) }),
+  );
+  const raced: any = await Promise.race([
+    safe.then((r) => (r.ok ? { fast: true, ok: true, v: r.v } : { fast: true, ok: false, err: r.err })),
+    new Promise((resolve) => setTimeout(() => resolve({ fast: false }), TH)),
+  ]);
+  if (raced.fast) {
+    if (raced.ok) return opts.format(raced.v as T);
+    return { content: [{ type: "text", text: `${opts.tool} failed: ${raced.err}` }], details: {}, isError: true };
+  }
+  // 超过阈值 → 转后台（登记共享后台任务表 + 占位返回 + 完成后 interrupt 推送）
+  const id = await _bgToolRegister(opts.label, opts.tool);
+  void (async () => {
+    let r: any;
+    try {
+      r = await Promise.race([
+        safe,
+        new Promise((resolve) => setTimeout(() => resolve({ ok: false, err: `background timeout (${HARD / 1000}s)` }), HARD)),
+      ]);
+    } catch (e: any) {
+      r = { ok: false, err: e?.message ?? String(e) };
+    }
+    const alive = await _bgToolUnregister(id);
+    if (!alive) return; // 被 kill → 不发完成推送
+    const elapsed = Math.max(1, Math.round((Date.now() - startTime) / 1000));
+    const res = r.ok
+      ? opts.format(r.v as T)
+      : { content: [{ type: "text", text: `${opts.tool} failed: ${r.err}` }], details: {}, isError: true };
+    const text = (res.content || []).filter((c: any) => c?.type === "text").map((c: any) => c.text).join("\n");
+    try {
+      outboxSend(opts.pi, "continuous-cmd-done", `${opts.tool} done (${elapsed}s):\n${text}`,
+        { title: opts.tool, status: res.isError ? "failed" : "done", recId: "", exitCode: res.isError ? 1 : 0, elapsedSec: elapsed, endTs: Date.now(), cmd: opts.label, output: text },
+        { deliverAs: "interrupt" });
+    } catch (e: any) {
+      console.error("[spirit.bio.organs/kernel.backbone/backbone.ts] bg notify: " + (e?.message || e));
+    }
+  })();
+  return {
+    content: [{ type: "text", text: `${opts.tool} 超过 ${TH / 1000}s 未完成 → 已转后台（任务 #${id}）：${opts.label}\n完成时会以 interrupt 消息推回结果（不用重复调用同一工具；可继续别的事或 wait 等结果）。` }],
+    details: { background: true },
+    isError: false,
+  };
+}
+
 /**
  * outbox flush：ack 检查 + 未送达重发。
  * 由 heart.ts 的 onHeartStateChange 在状态转 working 时调用。

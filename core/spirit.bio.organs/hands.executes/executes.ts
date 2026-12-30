@@ -156,7 +156,7 @@ interface RunningCmd {
   killedByUser: boolean;
   context: string;
   accum: string;
-  type: "bg" | "tty" | "web";
+  type: "bg" | "tty" | "web" | "tool"; // 2026-12-30："tool" = 1s 超时转后台的普通工具（raceToolToBackground，backbone.ts）
   tmuxSession?: string;
   /** 执行记录 id(shortRecId(cmd)),供 TUI 黄点判定"该任务是否仍在运行" */
   recId?: string;
