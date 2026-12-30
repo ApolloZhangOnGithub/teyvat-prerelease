@@ -382,6 +382,42 @@ function resolveSid(nameOrSid: string): string | null {
   return null;
 }
 
+// ── 外部 session（codex:/agy:/claude:）social 通道（2026-12-30 用户定稿）──
+//   - teyvat → 外部：social send to="codex:<uuid>" → 调 Studio 的 studio-session CLI 投递（原生 prompt 注入：codex app-server / agy_acp）
+//   - 外部 → teyvat：走 Studio 现有原生 prompt 注入（studio-session send teyvat:<sid> → daemon.sock prompt followUp）
+//   - 权限：每个 teyvat agent 一份 allowlist（SocialData/allowlist/<sid>.json，默认拒绝）——
+//     外部发消息进来时由 Studio 的 session_delivery.py 读这份名单裁定（不在名单 → 拒收并回「没有权限（接收方未允许）」）。
+//     允许 / 撤销 / 查看：social 的 allow / revoke / allowlist 动作。
+const EXTERNAL_ADDR_RE = /^(?:codex|agy|claude):[0-9a-fA-F][0-9a-fA-F-]{7,}$/;
+const EXTERNAL_ALLOW_DIR = join(SOCIAL_DIR, "allowlist");
+function externalAllowFile(sid: string): string { return join(EXTERNAL_ALLOW_DIR, `${sid}.json`); }
+function readExternalAllow(sid: string): string[] {
+  try { const j = JSON.parse(readFileSync(externalAllowFile(sid), "utf8")); if (Array.isArray(j)) return j; if (Array.isArray(j?.allowed)) return j.allowed; } catch (e) { /* 无文件 = 空名单（默认拒绝） */ }
+  return [];
+}
+function writeExternalAllow(sid: string, list: string[]): void {
+  mkdirSync(EXTERNAL_ALLOW_DIR, { recursive: true });
+  writeFileSync(externalAllowFile(sid), JSON.stringify({ allowed: list, updated: Date.now() }, null, 2), "utf8");
+}
+/** teyvat → 外部 session：调 studio-session CLI（它会把消息当原生 prompt 投进对方会话：codex app-server / agy_acp） */
+async function sendExternal(addr: string, text: string): Promise<{ to: string; mode_used: SocialMode; status: string; detail?: string }> {
+  const cli = join(homedir(), ".local", "bin", "studio-session");
+  if (!existsSync(cli)) return { to: addr, mode_used: "interrupt", status: "failed: studio-session CLI not found" };
+  const { spawn } = require("node:child_process") as typeof import("node:child_process");
+  return await new Promise((resolve) => {
+    let out = "", err = "";
+    const p = spawn(cli, ["send", addr], { env: { ...process.env } });
+    p.stdout?.on("data", (d: any) => { out += String(d); });
+    p.stderr?.on("data", (d: any) => { err += String(d); });
+    p.on("error", (e: any) => resolve({ to: addr, mode_used: "interrupt", status: "failed: " + String((e && e.message) || e) }));
+    p.on("close", (code: number | null) => {
+      if (code === 0) resolve({ to: addr, mode_used: "interrupt", status: "delivered", detail: out.trim().slice(0, 300) });
+      else resolve({ to: addr, mode_used: "interrupt", status: "failed: " + (err.trim() || out.trim() || ("exit " + code)).slice(0, 300) });
+    });
+    try { p.stdin?.end(text); } catch (e) { /* stdin 已关：忽略 */ }
+  });
+}
+
 /** 显示名：name (sid)；未知 sid 原样返回 */
 // 2026-09-07（用户反馈：远端 agent send 渲染显示 id 而非 name）：远端名字缓存——remoteSendOne 查 presence 时填充，displayName/displayNameShort 读它。
 const remoteNameCache = new Map<string, string>();
@@ -1201,6 +1237,12 @@ async function sendMessage(opts: { to: string; text: string; mode?: SocialMode; 
     return { receipts };
   }
 
+  // 外部 session 地址（codex:/agy:/claude:<uuid>）→ 调 Studio 的 studio-session CLI 投递（原生 prompt 注入）
+  if (EXTERNAL_ADDR_RE.test(target)) {
+    const r = await sendExternal(target, text);
+    return { receipts: [r] };
+  }
+
   // 单发
   let toSid = resolveSid(target);
   if (!toSid) {
@@ -1387,7 +1429,7 @@ function registerSocialTools(pi: ExtensionAPI): void {
       "Messages auto-inject: interrupt immediately, queue at turn end (hibernate blocked while pending).",
     promptSnippet: "social(action, ...) — send|list|focus|group|public|global",
     parameters: Type.Object({
-      action: Type.String({ messageDescription: "send | list | check-message | focus | group | public | global（public=公共聊天室，仅供跨框架；check-message=取消息/查历史（空参=未读、<房间id|名>=概览、latest N=历史、<sid|名>=与某 agent 往来）；global=跨设备查看）" }),
+      action: Type.String({ messageDescription: "send | list | check-message | focus | group | public | global | allow | revoke | allowlist（public=公共聊天室，仅供跨框架；check-message=取消息/查历史（空参=未读、<房间id|名>=概览、latest N=历史、<sid|名>=与某 agent 往来）；global=跨设备查看；allow/revoke/allowlist=外部 session（codex:/agy:/claude:）向本 agent 发消息的允许名单，默认拒绝）" }),
       to: Type.Optional(Type.String({ messageDescription: "目标（发给**人**）：send 用它发给单个 agent（sid | agent name | all）；注：群/房间请用 in，at=[...] 只是群发里的定向强调不能当收件人" })),
       in: Type.Optional(Type.String({ messageDescription: "目标（发给**群 / 房间**）：send 用它发给群（group:<gid>）或房间（<6 位房间编号|房间名>）；public 各 gop 也可用它代替 gid。规则：to=人，in=群/房间" })),
       text: Type.Optional(Type.String({ messageDescription: "send: 消息内容；check-message: 查询修饰（空/new/latest N/latest A-B）" })),
@@ -1562,6 +1604,25 @@ function registerSocialTools(pi: ExtensionAPI): void {
             ? `Sent a message in ${sendChan.name || sendChan.id} (${sendChan.id})${p.text ? `\n${p.text}` : ""}`
             : (receipts.length === 1 ? `Sent and ${modeUsed} ${toSid ? displayNameShort(toSid) : p.to}${toSid ? ` (${toSid})` : ""}\n${p.text}` : `Sent and ${modeUsed} to ${receipts.length} receiver(s):\n${lines.map(l => "  " + l).join("\n")}\n\n${p.text}`);
           return { content: [{ type: "text", text: contentText }], details: { social: true, action: "send", count: receipts.length, target, targetDisplay: toSid ? displayName(toSid) : target, targetName: toSid ? displayNameShort(toSid) : target, targetSid: toSid, chanId: sendChan?.id, chanName: sendChan?.name, modeUsed, text: p.text, ts: Date.now(), lines } };
+        }
+        case "allow": case "revoke": case "allowlist": {
+          // 2026-12-30（用户定稿）：外部 session（codex:/agy:/claude:）→ 本 agent 的 allowlist（默认拒绝）
+          const meSid = getMySid();
+          const extAddr = String(p.to ?? "").trim();
+          if (action === "allowlist") {
+            const list = readExternalAllow(meSid);
+            const body = list.length ? list.map((x, i) => `  ${i + 1}. ${x}`).join("\n") : "  (空——外部 session 默认全部拒绝)";
+            return { content: [{ type: "text", text: i18n(`外部 session 允许名单（允许向本 agent 发消息，共 ${list.length} 个）:\n${body}`, `External session allowlist (allowed to message me, ${list.length}):\n${body}`) }], details: { social: true, action: "allowlist", count: list.length, lines: list } };
+          }
+          if (!EXTERNAL_ADDR_RE.test(extAddr)) throw new Error(i18n(`social ${action}: 需要外部 session 地址作为 to（codex:<uuid> / agy:<uuid>）。用法: social({action:"${action}", to:"codex:<uuid>"})`, `social ${action}: requires an external session address in to (codex:<uuid> / agy:<uuid>). Usage: social({action:"${action}", to:"codex:<uuid>"})`));
+          const list = readExternalAllow(meSid);
+          if (action === "allow") {
+            if (!list.includes(extAddr)) { list.push(extAddr); writeExternalAllow(meSid, list); }
+            return { content: [{ type: "text", text: i18n(`已允许 ${extAddr} 向本 agent 发消息（allowlist 共 ${list.length} 个）`, `Allowed ${extAddr} to message me (allowlist: ${list.length})`) }], details: { social: true, action: "allow", count: list.length, lines: list } };
+          }
+          const idx = list.indexOf(extAddr);
+          if (idx >= 0) { list.splice(idx, 1); writeExternalAllow(meSid, list); }
+          return { content: [{ type: "text", text: idx >= 0 ? i18n(`已撤销 ${extAddr} 的权限（allowlist 剩 ${list.length} 个）`, `Revoked ${extAddr} (allowlist: ${list.length})`) : i18n(`${extAddr} 本来就不在 allowlist 里`, `${extAddr} is not in the allowlist`) }], details: { social: true, action: "revoke", count: list.length, lines: list } };
         }
         case "list": {
           // 2026-09-08（用户：list/global 冗余——组合参数）：list scope: 'local'(默认) | 'remote' | 'global'——scope=global 或带 view/device 参数时走跨设备视图（复用 socialGlobal；老 action:'global' 兼容别名同效果）；scope='remote' 走下方 remote 分支（等效旧 list remote:true）

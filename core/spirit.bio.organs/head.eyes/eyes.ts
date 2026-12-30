@@ -170,12 +170,14 @@ export default function (pi: ExtensionAPI) {
           return { content: [{ type: "text", text: i18n("Eyes 的 vlm 动作已禁用（2026-09-16）。请用 ocr（本地提取文字）或 native（把图注入当前视觉模型）。", "Eyes vlm action is disabled (2026-09-16). Use ocr (local text extraction) or native (inject the image into a vision model).") }], details: {}, isError: true };
         }
         case "ocr": {
+          // 2026-12-30（用户：eyes ocr 卡住 72s + interrupt 进不来）：把工具 4 参里的 signal 传下去 → 用户打断时 execFile 直接杀 OCR 子进程
+          if (_signal?.aborted) return { content: [{ type: "text", text: i18n("Eyes ocr 已取消（被打断）", "Eyes ocr cancelled (aborted)") }], details: {}, isError: true };
           if (p.mode === "structure") {
-            const r = await ocr.readStructure(p.path, { group: true });
+            const r = await ocr.readStructure(p.path, { group: true, signal: _signal });
             if ("error" in r) return { content: [{ type: "text", text: i18n(`OCR 失败: ${r.error}`, `OCR failed: ${r.error}`) }], details: {}, isError: true };
             return formatOcrStructure(r);
           }
-          return formatOcrText(await ocr.readText(p.path));
+          return formatOcrText(await ocr.readText(p.path, { signal: _signal }));
         }
         case "native": {
           // 2026-09-07 用户定稿：图片作为 image 块注入当前模型（模型看原图）。需当前为视觉模型，否则提示切换。/m

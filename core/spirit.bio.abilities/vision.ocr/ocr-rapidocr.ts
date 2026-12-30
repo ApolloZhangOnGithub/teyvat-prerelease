@@ -70,15 +70,18 @@ export class RapidocrOcrEngine implements OcrEngine {
     const t0 = Date.now();
     try {
       const { stdout } = await execFileAsync("python3", buildArgs(imagePath, options, "text"), {
-        timeout: OCR_TIMEOUT_MS, maxBuffer: MAX_BUFFER,
+        timeout: OCR_TIMEOUT_MS, maxBuffer: MAX_BUFFER, signal: options.signal, // 2026-12-30：同 macvision（interrupt 可杀子进程）
       });
       const text = stdout.trim();
       logEyes({ ts: new Date().toISOString(), mode: "text", path: imagePath, engine: "rapidocr", elapsedMs: Date.now() - t0, ok: true });
       return { text };
     } catch (e) {
-      const msg = String((e as { stderr?: string })?.stderr || (e as Error)?.message || e).trim();
+      const err: any = e;
+      if (err?.name === "AbortError" || options.signal?.aborted) return { error: "OCR 已取消（被用户打断）" };
+      const timedOut = !!err?.killed || err?.signal === "SIGTERM" || /ETIMEDOUT|timed out/i.test(String(err?.message || ""));
+      const msg = String(err?.stderr || err?.message || e).trim();
       logEyes({ ts: new Date().toISOString(), mode: "text", path: imagePath, engine: "rapidocr", error: msg.slice(0, 500), ok: false });
-      return { error: `OCR 失败: ${msg.slice(0, 300)}` };
+      return { error: timedOut ? `OCR 超时（${OCR_TIMEOUT_MS / 1000}s）：${msg.slice(0, 200)}` : `OCR 失败: ${msg.slice(0, 300)}` };
     }
   }
 
@@ -90,15 +93,18 @@ export class RapidocrOcrEngine implements OcrEngine {
     const t0 = Date.now();
     try {
       const { stdout } = await execFileAsync("python3", buildArgs(imagePath, options, "json"), {
-        timeout: OCR_TIMEOUT_MS, maxBuffer: MAX_BUFFER,
+        timeout: OCR_TIMEOUT_MS, maxBuffer: MAX_BUFFER, signal: options.signal,
       });
       const parsed = JSON.parse(stdout) as Omit<OcrStructured, "image"> & { image: { width: number; height: number } };
       logEyes({ ts: new Date().toISOString(), mode: "structure", path: imagePath, engine: "rapidocr", group: options.group, elapsedMs: Date.now() - t0, ok: true });
       return { ...parsed, image: { ...parsed.image, path: imagePath } };
     } catch (e) {
-      const msg = String((e as { stderr?: string })?.stderr || (e as Error)?.message || e).trim();
+      const err: any = e;
+      if (err?.name === "AbortError" || options.signal?.aborted) return { error: "OCR 已取消（被用户打断）" };
+      const timedOut = !!err?.killed || err?.signal === "SIGTERM" || /ETIMEDOUT|timed out/i.test(String(err?.message || ""));
+      const msg = String(err?.stderr || err?.message || e).trim();
       logEyes({ ts: new Date().toISOString(), mode: "structure", path: imagePath, engine: "rapidocr", error: msg.slice(0, 500), ok: false });
-      return { error: `OCR 失败: ${msg.slice(0, 300)}` };
+      return { error: timedOut ? `OCR 超时（${OCR_TIMEOUT_MS / 1000}s）：${msg.slice(0, 200)}` : `OCR 失败: ${msg.slice(0, 300)}` };
     }
   }
 }

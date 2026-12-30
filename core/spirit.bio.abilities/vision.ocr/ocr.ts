@@ -59,6 +59,8 @@ export interface OcrOptions {
   group?: boolean;
   /** 区域聚合的垂直间隙阈值（px），默认 30 */
   gap?: number;
+  /** 2026-12-30（用户：eyes ocr 卡住/挡 interrupt）：传出 AbortSignal → execFile 杀了子进程，用户 interrupt 能真的打断 OCR */
+  signal?: AbortSignal;
 }
 
 export interface OcrEngine {
