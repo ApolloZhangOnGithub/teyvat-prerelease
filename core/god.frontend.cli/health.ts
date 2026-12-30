@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { execSync } from "node:child_process";
+import { cnyCostOf } from "../spirit.abio.status/status.ts"; // 2026-12-30（用户）：usage.cost 是 USD（pi 的 model.cost 单位）→ 不能直接当 ¥；cnyCostOf 按 DeepSeek 官方人民币价（含峰谷）算
 
 const H = homedir();
 const PAIMON = process.env.PAIMON_HOME || join(H, ".teyvat");
@@ -145,7 +146,8 @@ function collectSessions(daysBack: number = 7): SessionSummary[] {
                     inputTokens += u.input || 0;
                     outputTokens += u.output || 0;
                     totalTokens += u.totalTokens || 0;
-                    cost += u.cost?.total || 0;
+                    // 2026-12-30（ISSUE：单价表/单位不对）：之前 cost += u.cost.total（USD）却按 ¥ 显示 → 差 ≈6.7×；改走 cnyCostOf（deepseek 官方 CNY 价含峰谷）
+                    cost += cnyCostOf(u, msg.provider || "", msg.model || "", ts || Date.now());
                   }
                   if (msg.model && !model) model = msg.model;
                 }

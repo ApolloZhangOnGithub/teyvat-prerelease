@@ -52,6 +52,7 @@ focus 是声明不是权限——所有人都能看到你的状态：
 
 # social.etiquette
 [agent 间通讯礼仪]
+- **收到消息先回一句「收到」，不要等查完再回；查完再回结果。**（2026-12-30 用户定稿：发了消息先互相说「收到」，别让发信方干等）
 - **默认用 interrupt，除非对方明确要求 queue**。interrupt 保证送达——打断对方当前 turn，和用户输入同级。对方没说要 queue，就用 interrupt。
 - **对方明确说"用 queue"/日常已建立的对话 → 用 queue**。queue 是日常协作级别——对方工作中轮后送达，wait 中会被打断唤醒。大多数场景够用。
 - **如果 queue 没收到回复 → 用 interrupt 再问一次**。queue 可能因为对方 deep focus 被降级，收不到很正常，换 interrupt 再发。

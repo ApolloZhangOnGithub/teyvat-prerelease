@@ -23,6 +23,8 @@ import { runtimeCacheDir, memoryDir, memoryDataDir, logerr, writeFileAtomic, rea
 //   ratio（记忆文件估算）决定 amem 帮不帮得上：文件也大 → 叫它 amem；文件不大、是活对话本身撑大的 → amem 归档不了，
 //   提示 amem 的 memory-reboot（只重载记忆）或 full-reboot（完整重启）——别把它锁死在"必须先 amem"里（memory.ts 的 tool_call 门禁同一规则）。
 let _urgentTurnsInEpisode = 0;
+// 2026-12-30（ISSUE 299 #4）：上一轮 continuous-next 注入的完整计划文本——相同就不再重复贴（只发一句「计划未变」）。
+let _lastAutoPlan = "";
 function _urgentContextNote(): string {
   try {
     const pid: string = (globalThis as any).__genshinPersonId || "";
@@ -329,6 +331,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event: any, ctx: any) => {
     if (isWorkerSession(ctx)) return;
     setUI(ctx.ui);
+    _lastAutoPlan = ""; // 2026-12-30（ISSUE 299 #4）：新 session 重新算——首条 continuous-next 要带完整计划
     // 2026-09-15（windows agent 建议，ISSUE 259 同期）：启动迁移——services.json 的 bigmodel key 自动落到
     // models.json 的 providers.bigmodel（缺失则创建），老用户升级后无需手动 /c 触发。
     // 幂等：已存在时只在 key 变化时写入。逻辑与 config.ts 的 syncModelsJson 保持一致（后续可抽公共模块）。
@@ -994,11 +997,19 @@ export default function (pi: ExtensionAPI) {
       }
     }
     if (intentions) {
-      dlog(`agent_end: intentions non-empty → auto-continue (count=${limits().count})`);
+      // 2026-12-30（ISSUE 299 #4 零损）：计划文本与上次注入完全一样 → 只发「计划未变」短提示，不再重复贴 1.5k 字完整计划
+      //   （实测无 toolCall 的回复后连续 4 轮注同一段 1.578k 字 → 白涨 prompt/Hit）
+      const _planNow = String(intentions);
+      const _planSame = _lastAutoPlan !== "" && _lastAutoPlan === _planNow;
+      _lastAutoPlan = _planNow;
+      dlog(`agent_end: intentions non-empty → auto-continue (count=${limits().count}${_planSame ? ", plan unchanged" : ""})`);
       setTimeout(() => {
         sendCustomMessage(pi, "continuous-next",
-          i18n(`【系统自动】继续工作（非用户指令，意图栈非空自动续命）。你的计划：\n${intentions}\n\n做完的删掉（intentions({old_string:'done item', new_string:''})），有新的加上。没事做了就调 wait 或 hibernate。`,
-               `[auto] Continue working (system auto-continue, not a user instruction). Your plan:\n${intentions}\n\nRemove finished items (intentions({old_string:'done item', new_string:''})), add new ones. If nothing left to do, call wait or hibernate.`));
+          _planSame
+            ? i18n(`【系统自动】继续工作（非用户指令，意图栈非空自动续命）。计划未变（同上次注入的完整计划，不重复贴）。做完的删掉（intentions({old_string:'done item', new_string:''})），有新的加上。没事做了就调 wait 或 hibernate。`,
+                   `[auto] Continue working (system auto-continue, not a user instruction). Plan unchanged (same as the previous injection — not repeated). Remove finished items, add new ones. If nothing left to do, call wait or hibernate.`)
+            : i18n(`【系统自动】继续工作（非用户指令，意图栈非空自动续命）。你的计划：\n${intentions}\n\n做完的删掉（intentions({old_string:'done item', new_string:''})），有新的加上。没事做了就调 wait 或 hibernate。`,
+                   `[auto] Continue working (system auto-continue, not a user instruction). Your plan:\n${intentions}\n\nRemove finished items (intentions({old_string:'done item', new_string:''})), add new ones. If nothing left to do, call wait or hibernate.`));
       }, 0);
     } else {
       dlog(`agent_end: intentions empty → prompt to plan (count=${limits().count})`);

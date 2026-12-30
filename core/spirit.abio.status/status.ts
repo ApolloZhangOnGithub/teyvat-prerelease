@@ -3,7 +3,8 @@
 // 文档: B.docs/Dev.Common/Wiki/Status(Tool & Concept).WIKI
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
-import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync } from "node:fs";
+import { readFile as readFileAsync } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { createRequire } from "node:module";
@@ -41,6 +42,30 @@ export function cfAnsi(hex: string) {
 }
 export function cfPaint(hex: string, text: string) {
   return `${cfAnsi(hex)}${text}\x1b[39m`;
+}
+
+// ── 花费换算：DeepSeek 官方人民币价（2026-12-30，用户：单价表/单位不对——今天 usage.cost 算 ¥1.73，余额实测掉了 ¥17.71）──
+// 官方价源: api-docs.deepseek.com/zh-cn/quick_start/pricing
+//   deepseek-flash 高峰（北京时间 周一~五 9-12、14-18）: Miss ¥2 / Out ¥8 / Hit ¥0.04 每百万；空闲时段半价
+//   deepseek-v4-pro 高峰: Miss ¥9 / Out ¥27 / Hit ¥0.30；空闲半价
+// 根因：pi 的 model.cost 是 USD（0.3/1.2/0.006 正好 = 人民币价 ÷ 6.6667，且是高峰价）→ usage.cost 是 USD，不能当人民币直接用。
+// 未计：中国法定节假日（官方算空闲，这里按平日算）；非 deepseek 用 pi 的 USD × 7.2 粗估。
+export function dsCnyRates(model: string, tsMs: number): { hit: number; miss: number; out: number } {
+  const bj = new Date(tsMs + 8 * 3600000);
+  const dow = bj.getUTCDay(), h = bj.getUTCHours() + bj.getUTCMinutes() / 60;
+  const peak = dow >= 1 && dow <= 5 && ((h >= 9 && h < 12) || (h >= 14 && h < 18));
+  const pro = /pro/i.test(model);
+  if (pro) return peak ? { hit: 0.30, miss: 9, out: 27 } : { hit: 0.15, miss: 4.5, out: 13.5 };
+  return peak ? { hit: 0.04, miss: 2, out: 8 } : { hit: 0.02, miss: 1, out: 4 };
+}
+/** 一条 assistant usage 的人民币花费（deepseek: 官方 CNY 价；其他: pi USD cost × 7.2） */
+export function cnyCostOf(u: any, provider: string, model: string, tsMs: number): number {
+  if (!u) return 0;
+  if (provider === "deepseek") {
+    const r = dsCnyRates(model || "", tsMs);
+    return ((Number(u.input || 0)) * r.miss + (Number(u.cacheRead || 0)) * r.hit + (Number(u.output || 0)) * r.out) / 1e6;
+  }
+  return Number(u.cost?.total || 0) * 7.2;
 }
 
 // ── DeepSeek 余额查询（2026-09-23 用户：余额预警；footer + status @balance 共用）──
@@ -126,8 +151,8 @@ export function registerStatusTool(_pi: ExtensionAPI) {
   registerPaimonTool({
     name: "status",
     label: "Status",
-    messageDescription: "Query yourself. Usage: status @identity | status @history [N] | status @name [make-nickname <名>] | status @model (当前模型) | status @model list (可切换清单) | status @balance | status @permissions | status switch-model <id>",
-    promptSnippet: "status @identity — query identity | status @history [N] — session 存续时期 | status @name — 查 name+nickname | status @name make-nickname <名> — 取别名（不动 name） | status @model — 当前模型 | status @model list — 可切换清单 | status @balance — 查余额（deepseek 实时/非 deepseek unavailable）| status @permissions — 授权状态 | status switch-model <id> — switch model (needs /a model auth)",
+    messageDescription: "Query yourself. Usage: status @identity | status @history [N] | status @name [make-nickname <名>] | status @model (当前模型) | status @model list (可切换清单) | status @balance | status @cost [today|7d|all] (花费) | status @permissions | status switch-model <id>",
+    promptSnippet: "status @identity — query identity | status @history [N] — session 存续时期 | status @name — 查 name+nickname | status @name make-nickname <名> — 取别名（不动 name） | status @model — 当前模型 | status @model list — 可切换清单 | status @balance — 查余额（deepseek 实时/非 deepseek unavailable）| status @cost [today|7d|all] — 每个 agent 花了多少钱（DeepSeek 官方人民币价，含峰谷）| status @permissions — 授权状态 | status switch-model <id> — switch model (needs /a model auth)",
     parameters: Type.Object({
       instruction: Type.String({ messageDescription: i18n("指令：@identity | @history [N 最近几个 session] | @name [make-nickname <名>] | @model（当前模型）| @model list（可切换清单）| @balance（查余额）| @permissions（授权状态）| switch-model <模型id>（切换模型，需 /a model 授权）", "Instruction: @identity | @history [N recent sessions] | @name [make-nickname <name>] | @model (current model) | @model list (available models) | @balance (query balance) | @permissions (authorization status) | switch-model <id> (switch model, needs /a model auth)") }),
     }),
@@ -158,6 +183,73 @@ export function registerStatusTool(_pi: ExtensionAPI) {
         return { content: [{ type: "text", text: T(
           `DeepSeek 余额: ${r.total_balance} ${r.currency}${r.is_available ? "" : "（不可用）"}\n  赠送 ${r.granted_balance} + 充值 ${r.topped_up_balance}\n  ${r.provider}:${r.model}\n  last updated: ${dt}`,
           `DeepSeek balance: ${r.total_balance} ${r.currency}${r.is_available ? "" : " (unavailable)"}\n  granted ${r.granted_balance} + topped up ${r.topped_up_balance}\n  ${r.provider}:${r.model}\n  last updated: ${dt}`) }] };
+      }
+      // @cost：花费统计（2026-12-30 用户）：扫 SessionData 的 usage，按 DeepSeek 官方人民币价算钱（含峰谷），每个 agent 花了多少
+      if (params.instruction === "@cost" || params.instruction.startsWith("@cost")) {
+        try {
+          const arg = params.instruction.replace(/^@cost\s*/, "").trim() || "today";
+          const now = Date.now();
+          let since = 0, label = "";
+          if (arg === "today") { const d = new Date(); d.setHours(0, 0, 0, 0); since = d.getTime(); label = T("今天", "today"); }
+          else if (arg === "7d") { since = now - 7 * 86400000; label = T("最近 7 天", "last 7 days"); }
+          else if (arg === "all") { since = 0; label = T("全部", "all"); }
+          else {
+            const m = arg.match(/^(\d+)([dh])$/);
+            if (!m) return { content: [{ type: "text", text: T(`未知时间段 "${arg}"。用法: status @cost [today|7d|all]`, `Unknown range "${arg}". Usage: status @cost [today|7d|all]`) }], isError: true };
+            since = now - parseInt(m[1], 10) * (m[2] === "d" ? 86400000 : 3600000); label = arg;
+          }
+          // DeepSeek 官方人民币价 + 峰谷：见模块顶的 dsCnyRates/cnyCostOf（与 health.ts 的 cost 统计同一套）
+          const USD_CNY = 7.2; // 非 deepseek：pi 的 usage.cost 是 USD → 粗换（同 cnyCostOf）
+          const sessRoot = join(homedir(), ".teyvat", "SessionData");
+          const names: Record<string, string> = {};
+          try { for (const p of JSON.parse(readFileSync(join(homedir(), ".teyvat", "MemoryData", "plist.json"), "utf8"))) names[p.id] = p.name; } catch (e: any) { console.error("[spirit.abio.status/status.ts] " + (e?.message || e)); }
+          const agg: Record<string, { name: string; calls: number; cny: number; miss: number; hit: number; out: number }> = {};
+          const byModel: Record<string, number> = {};
+          let cnyAll = 0, callsAll = 0, missAll = 0, hitAll = 0, outAll = 0;
+          let sids: string[] = [];
+          try { sids = readdirSync(sessRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch (e: any) { console.error("[spirit.abio.status/status.ts] " + (e?.message || e)); }
+          for (const sid of sids) {
+            const dir = join(sessRoot, sid);
+            let files: string[] = [];
+            try { files = readdirSync(dir).filter((f) => f.endsWith(".jsonl")); } catch (e: any) { console.error("[spirit.abio.status/status.ts] " + (e?.message || e)); continue; }
+            for (const f of files) {
+              const fp = join(dir, f);
+              try { if (since > 0 && statSync(fp).mtimeMs < since) continue; } catch (e: any) { continue; }
+              let raw = "";
+              try { raw = await readFileAsync(fp, "utf8"); } catch (e: any) { continue; }
+              for (const line of raw.split("\n")) {
+                if (!line.includes('"usage"')) continue;
+                let o: any; try { o = JSON.parse(line); } catch (e: any) { continue; }
+                const m = o?.message || o;
+                if (m?.role !== "assistant" || !m?.usage) continue;
+                const ts = typeof m.timestamp === "number" ? m.timestamp : (Date.parse(String(m.timestamp || "")) || 0);
+                if (!ts || ts < since) continue;
+                const u = m.usage;
+                const prov = String(m.provider || ""), mdl = String(m.model || "?");
+                const inp = Number(u.input || 0), cr = Number(u.cacheRead || 0), out = Number(u.output || 0);
+                const cny = cnyCostOf(u, prov, mdl, ts);
+                const a = agg[sid] || (agg[sid] = { name: names[sid] || sid, calls: 0, cny: 0, miss: 0, hit: 0, out: 0 });
+                a.calls++; a.cny += cny; a.miss += inp; a.hit += cr; a.out += out;
+                const mk = prov + ":" + mdl; byModel[mk] = (byModel[mk] || 0) + cny;
+                cnyAll += cny; callsAll++; missAll += inp; hitAll += cr; outAll += out;
+              }
+            }
+          }
+          const fT = (n: number) => n < 1000 ? String(n) : n < 1e6 ? (n / 1e3).toFixed(1) + "k" : (n / 1e6).toFixed(2) + "M";
+          const rows: string[][] = [[T("agent", "agent"), T("调用", "calls"), T("花费 ¥", "cost ¥"), "Miss", "Hit", "Out"]];
+          for (const [, a] of Object.entries(agg).sort((x, y) => y[1].cny - x[1].cny)) rows.push([a.name, String(a.calls), "¥" + a.cny.toFixed(2), fT(a.miss), fT(a.hit), fT(a.out)]);
+          const md = rows.map((r) => "| " + r.join(" | ") + " |");
+          md.splice(1, 0, "|" + rows[0].map(() => "---").join("|") + "|");
+          const modelLine = Object.entries(byModel).sort((x, y) => y[1] - x[1]).map(([k, v]) => `${k} ¥${v.toFixed(2)}`).join(" · ");
+          const sinceStr = since > 0 ? new Date(since).toLocaleString() : "-";
+          const text = `${T("花费估算", "Estimated cost")}（${label}，${sinceStr} → ${new Date(now).toLocaleString()}）\n` + md.join("\n") +
+            `\n\n${T("合计", "Total")}: ¥${cnyAll.toFixed(2)} · ${callsAll} ${T("次调用", "calls")} · Miss ${fT(missAll)} / Hit ${fT(hitAll)} / Out ${fT(outAll)}` +
+            (modelLine ? `\n${T("按模型", "By model")}: ${modelLine}` : "") +
+            `\n${T("口径：deepseek 按官方人民币价（高峰=北京时间周一~五 9-12/14-18，其余半价；未计法定节假日）；非 deepseek 用 pi 的 USD ×7.2 粗估。", "Basis: deepseek uses official CNY rates (peak = Mon-Fri 9-12 & 14-18 Beijing time, half price otherwise; CN holidays not accounted); other providers ≈ pi USD × 7.2.")}`;
+          return { content: [{ type: "text", text }], details: { markdown: true } };
+        } catch (e: any) {
+          return { content: [{ type: "text", text: T(`统计失败: ${e?.message || e}`, `Cost stats failed: ${e?.message || e}`) }], isError: true };
+        }
       }
       // @history：列出自己的所有存续时期（session 生命周期，来自 sessions.log：start/end 事件配对）
       // status @history → 全部；status @history N → 最近 N 个 session

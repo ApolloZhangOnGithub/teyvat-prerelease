@@ -542,6 +542,9 @@ export default function registerMemory(pi: ExtensionAPI) {
         const tr = trackBlock({ kind: btKind, tool: btTool, toolCallId: (e as any).toolCallId, ts: (e as any).ts_start });
         (e as any).blockId = tr.id;
       }
+      // 2026-12-30（ISSUE 299 #3，零损）：ts_end === ts_start（实测 100% 行相等）→ 不写 ts_end（省 ~6% context.md 字符）；
+      //   读侧都是 ts_start 优先（memory-amem.ts L136/L341），ts_end 只是兼容旧行的兵底。
+      if ((e as any).ts_end === (e as any).ts_start) delete (e as any).ts_end;
       const jsonl = JSON.stringify(e) + "\n";
       // 连续去重：与上一条签名相同则跳过（防自噬膨胀）
       // toolCall 的内容在 tool 子对象里（tool.name + tool.args），不在 content/text/think 字段，
