@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { execFile } from "node:child_process";
 
 import { getPrompt } from "#kernel_ribosome";
-import { registerPaimonTool, sendCustomMessage, resultContent } from "#kernel_backbone";
+import { registerPaimonTool, sendCustomMessage, resultContent, outboxSend } from "#kernel_backbone";
 import { renderToolCall, renderMessage } from "#tui_blockrender";
 import { IS_DEV } from "#paths";
 import { i18n } from "#tui_localizations";
@@ -812,11 +812,32 @@ export default function (pi: ExtensionAPI) {
 
     const prependNotices: string[] = [];
 
+    // 2026-12-30（用户 via good-agent-on-earth-01）：语法检查也走「1s 没完转后台」——
+    // bun build / py_compile 遇到大文件时可能 >1s；超过 1s 不在 turn 里死等，后台完成后 outboxSend(interrupt) 推回。
+    const synWarnMaybeBg = async (filePath: string): Promise<string | null> => {
+      const pSyn = syntaxCheck(filePath);
+      const raced: any = await Promise.race([
+        pSyn.then((v) => ({ fast: true, v })),
+        new Promise((resolve) => setTimeout(() => resolve({ fast: false }), 1000)),
+      ]);
+      if (raced.fast) return raced.v;
+      void (async () => {
+        try {
+          const w = await pSyn;
+          if (!w) return;
+          try {
+            outboxSend(pi, "continuous-cmd-done", w, { title: `syntax ${basename(filePath)}`, status: "failed", recId: "", exitCode: 1, elapsedSec: 1, endTs: Date.now(), cmd: `syntaxCheck ${filePath}`, output: w }, { deliverAs: "interrupt" });
+          } catch (e: any) { console.error("[spirit.bio.organs/hands.fileacts/fileacts.ts] syntax bg notify: " + (e?.message || e)); }
+        } catch (e: any) { console.error("[spirit.bio.organs/hands.fileacts/fileacts.ts] syntax bg: " + (e?.message || e)); }
+      })();
+      return null;
+    };
+
     // ── write 后语法检查 ──
     if (event.toolName === "write" && !event.isError) {
       const path = (event.input as any)?.path ?? (event.input as any)?.file_path;
       if (path && !isExempt(path)) {
-        const synWarn = await syntaxCheck(path);
+        const synWarn = await synWarnMaybeBg(path);
         if (synWarn) prependNotices.push(synWarn);
       }
     }
@@ -825,7 +846,7 @@ export default function (pi: ExtensionAPI) {
       const path = (event.input as any)?.path ?? (event.input as any)?.file_path;
       if (!path || isExempt(path)) return;
 
-      const synWarn = await syntaxCheck(path);
+      const synWarn = await synWarnMaybeBg(path);
       if (synWarn) prependNotices.push(synWarn);
 
       // 编辑 DNA 文件后自动装配（promotor.dna 声明 + CHRs/*.CHR 内容）

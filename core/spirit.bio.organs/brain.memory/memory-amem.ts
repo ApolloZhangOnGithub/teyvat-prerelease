@@ -14,7 +14,7 @@ import * as path from "node:path";
 import { homedir } from "node:os";
 import { getSessionRole, getPrompt } from "#kernel_ribosome";
 import { memoryDir, personDataDir as _personDataDir, memoryDataDir, sessionDirFor, estimateTokens, monitorDataFile, runtimeCacheDir as _runtimeCacheDir, readGrowthLast } from "#paths";
-import { registerPaimonTool, sendCustomMessage, resultContent } from "#kernel_backbone";
+import { registerPaimonTool, sendCustomMessage, resultContent, raceToolToBackground } from "#kernel_backbone"; // 2026-12-30：raceToolToBackground（1s 没完转后台）
 import { renderToolCall, renderMessage, SYM } from "#tui_blockrender";
 import { createHash, randomBytes } from "node:crypto";
 import { logerr } from "#paths";
@@ -564,6 +564,8 @@ export function registerAmemTool(pi: ExtensionAPI, deps: AmemDeps): void {
       hash_key: Type.Optional(Type.String({ messageDescription: "From check step. Required for manage/archive/revert mutations." })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+      // 2026-12-30（用户 via good-agent-on-earth-01）：耗时工具 1 秒没完就转后台（amem 大 context 归档/扫描可能 >1s）
+      const pAmem = (async () => {
       if (!deps.personDir()) return { content: [{ type: "text", text: "ERR: No person directory." }], details: {}, isError: true };
       if (getSessionRole() !== "main") return { content: [{ type: "text", text: "ERR: Only main session." }], details: {}, isError: true };
       _refreshAmemLimits(); // ISSUE 147：按当前模型窗口刷新保护区/容量阈值（切模型后也能跟上）
@@ -1272,6 +1274,8 @@ export function registerAmemTool(pi: ExtensionAPI, deps: AmemDeps): void {
       }
 
       return { content: [{ type: "text", text: `ERR: unknown action ${params.action}` }], details: {}, isError: true };
+      })();
+      return await raceToolToBackground({ pi, tool: "amem", label: `amem ${params?.action ?? "?"}${params?.title ? " " + params.title : ""}`, promise: pAmem, format: (v: any) => v });
     },
   });
 

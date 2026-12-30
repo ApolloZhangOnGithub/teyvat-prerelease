@@ -15,7 +15,7 @@
 // 文档: B.docs/Dev.Common/Wiki/Social(Agent Communication).WIKI
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
-import { registerPaimonTool, sendCustomMessage } from "#kernel_backbone";
+import { registerPaimonTool, sendCustomMessage, raceToolToBackground } from "#kernel_backbone"; // 2026-12-30：raceToolToBackground（1s 没完转后台）
 import { renderToolCall, renderMessage, GUTTER, lineNumbered, SYM } from "#tui_blockrender";
 import { i18n } from "#tui_localizations";
 import { createRequire } from "node:module";
@@ -1560,6 +1560,8 @@ function registerSocialTools(pi: ExtensionAPI): void {
       return renderMessage.output(theme, ctx, [{ type: "text", text }]);
     },
     async execute(_id, rawParams, _signal, _onUpdate, _ctx) {
+      // 2026-12-30（用户 via good-agent-on-earth-01）：耗时工具 1 秒没完就转后台（social 跨设备/scan 可能 >1s）
+      const pSocial = (async () => {
       const action = String(rawParams?.action ?? "").trim();
       const p = (rawParams ?? {}) as any;
       switch (action) {
@@ -2108,6 +2110,8 @@ function registerSocialTools(pi: ExtensionAPI): void {
         default:
           throw new Error(`social: unknown action "${action}" (send|list|check-message|focus|group|public)`);
       }
+      })();
+      return await raceToolToBackground({ pi, tool: "social", label: `social ${String(rawParams?.action ?? "")}`, promise: pSocial, format: (v: any) => v });
     },
   });
 }

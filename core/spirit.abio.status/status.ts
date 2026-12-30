@@ -12,7 +12,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 const _execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url); // 2026-09-13：@model 里 require(pi-ai models.generated.js) 在 ESM 下 ReferenceError 被 catch 吞掉 → 官方 catalog 从未合并进列表
-import { registerPaimonTool } from "#kernel_backbone";
+import { registerPaimonTool, raceToolToBackground } from "#kernel_backbone"; // 2026-12-30：raceToolToBackground（1s 没完转后台）
 import { renderToolCall, renderMessage } from "#tui_blockrender";
 import { i18n } from "#tui_localizations";
 import { readGrowthLast } from "#paths";
@@ -186,6 +186,8 @@ export function registerStatusTool(_pi: ExtensionAPI) {
       }
       // @cost：花费统计（2026-12-30 用户）：扫 SessionData 的 usage，按 DeepSeek 官方人民币价算钱（含峰谷），每个 agent 花了多少
       if (params.instruction === "@cost" || params.instruction.startsWith("@cost")) {
+        // 2026-12-30（用户 via good-agent-on-earth-01）：耗时工具 1 秒没完就转后台（@cost 要扫全 SessionData，可能 >1s）
+        const pCost = (async () => {
         try {
           const arg = params.instruction.replace(/^@cost\s*/, "").trim() || "today";
           const now = Date.now();
@@ -250,6 +252,8 @@ export function registerStatusTool(_pi: ExtensionAPI) {
         } catch (e: any) {
           return { content: [{ type: "text", text: T(`统计失败: ${e?.message || e}`, `Cost stats failed: ${e?.message || e}`) }], isError: true };
         }
+        })();
+        return await raceToolToBackground({ pi: _pi, tool: "status @cost", label: `status ${params.instruction}`, promise: pCost, format: (v: any) => v });
       }
       // @history：列出自己的所有存续时期（session 生命周期，来自 sessions.log：start/end 事件配对）
       // status @history → 全部；status @history N → 最近 N 个 session
