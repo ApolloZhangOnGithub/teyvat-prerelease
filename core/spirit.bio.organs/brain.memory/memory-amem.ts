@@ -916,13 +916,22 @@ export function registerAmemTool(pi: ExtensionAPI, deps: AmemDeps): void {
         };
         const splitRange = (rs: number, re: number) => {
           const kept: string[] = [], swept: string[] = [];
-          for (const line of ctx.slice(rs, re).split("\n")) {
+          const lines = ctx.slice(rs, re).split("\n");
+          let firstSweptLine = -1;
+          for (let li = 0; li < lines.length; li++) {
+            const line = lines[li];
             const t = line.trim();
             if (!t.startsWith("{")) { kept.push(line); continue; }
             let o: any = null; try { o = JSON.parse(t); } catch { /* 坏行：保留原样，不刷日志 */ }
-            if (o && matchRow(o)) swept.push(line); else kept.push(line);
+            if (o && matchRow(o)) { swept.push(line); if (firstSweptLine < 0) firstSweptLine = li; } else kept.push(line);
           }
-          return { kept, swept };
+          // 2026-12-30（ISSUE 299 #1）：
+          //   免锚点模式 rStart=0，旧代码把 [amem swap] 块放在区间最前面（byte 0）——即使 [0..firstSwept) 一行没动，
+          //   整份 context.md 从 byte 0 起全部位移 → memory-snapshot 前缀缓存全废（实测 9/9 次 KV 前缀回退都来自 amem archive）。
+          //   现在把「第一条命中行之前未动的前缀」原样留在原位，块落在 firstSwept 处（head 逐字节不变）。
+          const head = firstSweptLine > 0 ? lines.slice(0, firstSweptLine).join("\n") : "";
+          const keptTail = firstSweptLine >= 0 ? kept.slice(firstSweptLine) : kept;
+          return { kept, swept, head, keptTail };
         };
 
         if (params.hash_key) {
@@ -937,7 +946,7 @@ export function registerAmemTool(pi: ExtensionAPI, deps: AmemDeps): void {
           // types 必须与 check 一致——否则 check 看到的条数/预览与实际归档不符
           const lockedTypes: string[] = Array.isArray(v.data.types) ? v.data.types : [];
           if (lockedTypes.join(",") !== normTypes.join(",")) return { content: [{ type: "text", text: `ERR: types changed since check (checked: ${lockedTypes.join(",")}; now: ${normTypes.join(",")}) — re-check.` }], details: {}, isError: true };
-          const { kept: kept2, swept: swept2 } = splitRange(rStart, rEnd);
+          const { swept: swept2, head: head2, keptTail: keptTail2 } = splitRange(rStart, rEnd);
           const sweptText2 = swept2.join("\n");
           if (swept2.length === 0) return _soft(`amem ${actName}: 0 entries to remove in locked range.`);
           const rangeText2 = ctx.slice(rStart, rEnd);
@@ -945,7 +954,7 @@ export function registerAmemTool(pi: ExtensionAPI, deps: AmemDeps): void {
           const amId = _nextAmId();
           try { fs.mkdirSync(manageDir, { recursive: true }); } catch (e) { console.error("[spirit.bio.organs/brain.memory/memory.ts] " + ((e as any)?.message || e)); }
           const ts = _timeSpan(sweptText2);
-          const keptText = kept2.join("\n");
+          const keptText = keptTail2.join("\n"); // 2026-12-30（ISSUE 299 #1）：只拼「首条命中之后」的保留行；head2（未动前缀）原样留在原位
           // 交换块：原位留下【总结内容】（标题+摘要+归档指引），不是一行代码 marker——
           // 模型不 revert 也能从总结知道这段记忆讲了什么（用户设计："替换进去的东西应该直接加上这段标题和摘要"）。
           // 附带自解释的替换前后元数据（用户设计："除了数字本身，前面也要写上是什么，否则模型不知道"）。
@@ -953,7 +962,7 @@ export function registerAmemTool(pi: ExtensionAPI, deps: AmemDeps): void {
           const mkMarker = (rangeLen: number) => markerBase + i18n(`\n（记忆交换: 替换前 begin_index=${rStart}, end_index=${rEnd}, length=${rEnd - rStart}, context_length=${ctx.length} → 替换后 begin_index=${rStart}, end_index=${rStart + rangeLen}, length=${rangeLen}, context_length=${ctx.length - (rEnd - rStart) + rangeLen}；交换出 ${swept2.length} 条 ${normTypes.join("/")} 记录 ${sweptText2.length}c → ActiveManage/${amId}.json；amem(fetch, id=\"${amId}\") 查原文，amem(revert, id=\"${amId}\") 还原）`, `\n(memory swap: before begin_index=${rStart}, end_index=${rEnd}, length=${rEnd - rStart}, context_length=${ctx.length} → after begin_index=${rStart}, end_index=${rStart + rangeLen}, length=${rangeLen}, context_length=${ctx.length - (rEnd - rStart) + rangeLen}; swapped out ${swept2.length} ${normTypes.join("/")} record(s), ${sweptText2.length}c → ActiveManage/${amId}.json; amem(fetch, id=\"${amId}\") to view the original, amem(revert, id=\"${amId}\") to restore)`);
           // 2026-09-13：替换后范围 = 总结块 + 保留行（之前只报 markerBase.length，与真实值差一整段）→ 定点迭代；
           // 范围首尾都已对齐整行，块后接保留行或下一条记录之间必有换行（不会粘连）
-          const build = (len: number) => { const mk = mkMarker(len); return keptText ? mk + "\n" + keptText : mk; };
+          const build = (len: number) => { const mk = mkMarker(len); const rest = keptText ? mk + "\n" + keptText : mk; return head2 ? head2 + "\n" + rest : rest; }; // 2026-12-30（ISSUE 299 #1）：head 原样 → 块落在首条命中行处，byte 0 前缀逐字节不变（KV 前缀缓存可命中）
           let modifiedRange = build(0);
           for (let i = 0; i < 4; i++) { const next = build(modifiedRange.length); const done = next.length === modifiedRange.length; modifiedRange = next; if (done) break; }
           const newCtx = ctx.slice(0, rStart) + modifiedRange + ctx.slice(rEnd);

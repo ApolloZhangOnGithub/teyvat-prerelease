@@ -295,6 +295,21 @@ export default function registerMemory(pi: ExtensionAPI) {
       }
       if (lastTurnStart > 0) {
         const um: any = base[lastTurnStart];
+        // 2026-12-30（ISSUE 299 #2）：边界是 custom（自治回合：continuous-next / social / cmd-done）时，
+        //   快照的 excludeRowsSince 是 _lastUserRowTsInContext()（只认 role=user，比边界早）→ 快照剔掉 [user..now)，
+        //   而活窗口又从 custom 边界开始裁 → [last_user .. boundary) 这段两头都不在请求视图（丢记录）。
+        //   对齐：custom 消息本来不写 context.md，用边界消息自己的 ts 重建快照，按 ts 切正好无缝（<bts 留在快照，>=bts 在活窗口）。
+        if (um?.role === "custom") {
+          const bts = _getMsgTs(um);
+          if (bts && bts > 0 && bts !== _pendingCompactT0) {
+            if (_pendingSnapshotTimer) { clearTimeout(_pendingSnapshotTimer); _pendingSnapshotTimer = null; } // 别让旧 t0 的异步预建再盖回来
+            try { _snapshotOverride = buildSnapshot({ excludeRowsSince: bts }); } catch (e) { console.error("[spirit.bio.organs/brain.memory/memory.ts] " + ((e as any)?.message || e)); }
+            if (_snapshotOverride) {
+              next = (next || msgs).slice();
+              next[snapIdx] = { ...next[snapIdx], content: _snapshotOverride };
+            }
+          }
+        }
         _compactBoundary = {
           index: lastTurnStart,
           ts: _getMsgTs(um),
